@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [0.6.5-alpha.2] - 2026-12-19
+
+客户端预览版（GitHub Pre-release），在 `0.6.5-alpha.1` 基础上继续修复社区反馈与独立复验发现的问题；正式稳定版与 Steam 创意工坊仍为 `0.6.4`，`lobby-service` 保持 `0.6.3`。详细说明见 [`docs/RELEASE_NOTES_V0.6.5_ALPHA2_ZH.md`](docs/RELEASE_NOTES_V0.6.5_ALPHA2_ZH.md)。
+
+### Fixed
+
+- 修复 301（`tail_v1`）新开局路径中准备房成员离队重连后的玩家顺序错位：房主在 `StartRunLobby.BeginRunForAllPlayers` 发出开局消息与本地初始化前按权威槽位顺序规范化玩家列表，避免 `RunRngSet seed should not change during the run!` 异常（#46）。
+- 适配游戏 `0.114` `CardModel.UpgradeInternal(bool)` 与 `0.115` 五参 `RunHistoryUtilities.CreateRunHistoryEntry(..., int dreadStreak, PlatformType)`（保留旧版兼容），修复聊天卡牌引用预览降级与安全放弃异常；并加固安全放弃存档保护，增加备份可恢复性/SHA-256 校验、主档为空时自动回退 `.backup`、前置反射缺失/抛错中止、删档失败重试幂等检查点与 `RemoveSaveRoomBinding` 异常隔离（#53）。
+- 隔离换票重连期间的新待切换流与旧活跃流，防止中途广播（如 `PlayerJoined`）提前消耗新流 `seq=1`；旧连接延迟断开时不再清除新流状态或踢人绑定，并新增 30 秒离线挂起流清理；同步修正 `v0.6.5-alpha.1` 发布说明中的 writer reset 日志检索词与 `processedPeers` 说明（#48）。
+- 补充桌面端聊天浮层展开/淡出/折叠三态下 `RoomChatToggleWrap` 中心区域点击穿透回归测试（#49）。
+
 ## [0.6.5-alpha.1] - 2026-11-24
 
 客户端预览版（GitHub Pre-release），正式稳定版与 Steam 创意工坊仍为 `0.6.4`，`lobby-service` 保持 `0.6.3`。详细说明见 [`docs/RELEASE_NOTES_V0.6.5_ALPHA1_ZH.md`](docs/RELEASE_NOTES_V0.6.5_ALPHA1_ZH.md)。
