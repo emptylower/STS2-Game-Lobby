@@ -414,6 +414,77 @@ public sealed class LanConnectRoomChatShellTests
     }
 
     [TestCase]
+    public async Task Scenario_49A_desktop_expanded_collapsed_and_faded_states_do_not_block_clicks_at_toggle_wrap_center()
+    {
+        using RoomChatFixture fixture = await RoomChatFixture.OpenWithServerSupport();
+        fixture.Overlay.ConfigurePointerModeForTests(LanConnectPointerMode.Mouse);
+        await AwaitStableLayout(fixture.Runner);
+
+        Control toggleWrap = FindNode<Control>(fixture.Overlay, "RoomChatToggleWrap");
+        Button toggleButton = FindNode<Button>(fixture.Overlay, "RoomChatToggleButton");
+        Control panelFade = FindNode<Control>(fixture.Overlay, "RoomChatPanelFadeContainer");
+        AssertThat(toggleWrap.MouseFilter).IsEqual(Control.MouseFilterEnum.Ignore);
+        AssertThat(panelFade.MouseFilter).IsEqual(Control.MouseFilterEnum.Ignore);
+        AssertThat(toggleButton.Visible).IsFalse();
+
+        Rect2 wrapRect = toggleWrap.GetGlobalRect();
+        AssertThat(wrapRect.Size.X).IsGreaterEqual(56f);
+        AssertThat(wrapRect.Size.Y).IsGreaterEqual(56f);
+
+        Button underlyingGear = new()
+        {
+            Name = "UnderlyingDesktopGearAtToggleWrap",
+            Position = wrapRect.Position,
+            Size = wrapRect.Size
+        };
+        int gearClicks = 0;
+        underlyingGear.Pressed += () => gearClicks++;
+        fixture.Overlay.GetViewport().AddChild(underlyingGear);
+        await fixture.Runner.AwaitIdleFrame();
+
+        Viewport viewport = fixture.Overlay.GetViewport();
+        async Task ClickWrapCenterAsync()
+        {
+            Vector2 center = toggleWrap.GetGlobalRect().GetCenter();
+            viewport.PushInput(new InputEventMouseButton
+            {
+                ButtonIndex = MouseButton.Left,
+                Pressed = true,
+                Position = center
+            }, inLocalCoords: true);
+            viewport.PushInput(new InputEventMouseButton
+            {
+                ButtonIndex = MouseButton.Left,
+                Pressed = false,
+                Position = center
+            }, inLocalCoords: true);
+            await fixture.Runner.AwaitIdleFrame();
+        }
+
+        // 1. Desktop expanded state
+        AssertThat(fixture.Overlay.TestState.PanelOpen).IsTrue();
+        await ClickWrapCenterAsync();
+        AssertThat(gearClicks).IsEqual(1);
+
+        // 2. Desktop faded state
+        FakeClock clock = new();
+        fixture.Overlay.ConfigureFadeForTests(clock, () => true);
+        clock.NowSeconds = 12d;
+        fixture.Overlay.RefreshFadeForTests();
+        await AwaitStableLayout(fixture.Runner);
+        AssertThat(fixture.Overlay.TestState.FadePhase).IsEqual(LanConnectRoomOverlayFadePhase.Faded);
+        await ClickWrapCenterAsync();
+        AssertThat(gearClicks).IsEqual(2);
+
+        // 3. Desktop collapsed state
+        await fixture.Overlay.CloseForTests();
+        await AwaitStableLayout(fixture.Runner);
+        AssertThat(fixture.Overlay.TestState.PanelOpen).IsFalse();
+        await ClickWrapCenterAsync();
+        AssertThat(gearClicks).IsEqual(3);
+    }
+
+    [TestCase]
     public async Task Touch_long_press_on_toggle_bubble_moves_overlay_without_opening_and_strip_drag_does_not_eat_next_tap()
     {
         using RoomChatFixture fixture = await RoomChatFixture.OpenWithServerSupport();

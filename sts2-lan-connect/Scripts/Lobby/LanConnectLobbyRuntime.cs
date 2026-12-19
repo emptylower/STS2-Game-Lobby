@@ -2491,11 +2491,19 @@ internal sealed partial class LanConnectLobbyRuntime :
                                 nativePeerId,
                                 flowNonce,
                                 peerNativeBusTypeId);
-                            if (session.ObserveNativeControlBinding(nativePeerId))
+                            LanConnectNativeFlowBindingDecision bindingDecision =
+                                session.ObserveNativeControlBinding(nativePeerId, flowNonce, peerNativeBusTypeId);
+                            if (bindingDecision.ShouldActivateNow)
                             {
                                 LanConnectTailMessageRuntime.Shared.ActivateHostNativeFlow(
                                     session.NetService,
                                     nativePeerId);
+                            }
+                            else if (bindingDecision.IsReplacementFlow && bindingDecision.ConnectedGeneration.HasValue)
+                            {
+                                Log.Info(
+                                    $"sts2_lan_connect tail: queued replacement native flow for peer {nativePeerId} " +
+                                    $"(preparedGen={bindingDecision.PreparedGeneration}, activeConnectedGen={bindingDecision.ConnectedGeneration}).");
                             }
                         }
                         catch (Exception exception) when (exception is InvalidDataException or LanConnectProtocolException)
@@ -3612,8 +3620,7 @@ internal sealed partial class LanConnectLobbyRuntime :
         private Action<LobbyControlEnvelope>? _controlEnvelopeHandler;
         internal readonly HashSet<ulong> _connectedPeerIds = new();
         // native flow 激活会合点：控制通道已绑定 且 peer 已连接，两者齐备时 flush 延迟扩展帧。
-        private readonly HashSet<ulong> _nativePreparedPeerIds = [];
-        private readonly HashSet<ulong> _nativeConnectedPeerIds = [];
+        private readonly LanConnectNativePeerFlowLifecycle _nativePeerFlowLifecycle = new();
         private readonly LanConnectLobbyKickTargetDirectory _kickTargets = new();
         private readonly object _pendingKickSync = new();
         private readonly Dictionary<string, TaskCompletionSource<LobbyControlEnvelope>> _pendingKicks =
@@ -3729,14 +3736,11 @@ internal sealed partial class LanConnectLobbyRuntime :
             }
         }
 
-        public bool ObserveNativeControlBinding(ulong peerNetId)
-        {
-            lock (_nativePreparedPeerIds)
-            {
-                _nativePreparedPeerIds.Add(peerNetId);
-                return _nativeConnectedPeerIds.Contains(peerNetId);
-            }
-        }
+        public LanConnectNativeFlowBindingDecision ObserveNativeControlBinding(
+            ulong peerNetId,
+            ReadOnlySpan<byte> flowNonce,
+            int peerNativeBusTypeId) =>
+            _nativePeerFlowLifecycle.ObserveControlBinding(peerNetId, flowNonce, peerNativeBusTypeId);
 
         public bool RememberKickBinding(string playerNetId, string bindingId)
         {
@@ -3813,23 +3817,11 @@ internal sealed partial class LanConnectLobbyRuntime :
             }
         }
 
-        private bool ObserveNativePeerConnected(ulong peerNetId)
-        {
-            lock (_nativePreparedPeerIds)
-            {
-                _nativeConnectedPeerIds.Add(peerNetId);
-                return _nativePreparedPeerIds.Contains(peerNetId);
-            }
-        }
+        private bool ObserveNativePeerConnected(ulong peerNetId) =>
+            _nativePeerFlowLifecycle.ObservePeerConnected(peerNetId, out _);
 
-        private void ObserveNativePeerDisconnected(ulong peerNetId)
-        {
-            lock (_nativePreparedPeerIds)
-            {
-                _nativeConnectedPeerIds.Remove(peerNetId);
-                _nativePreparedPeerIds.Remove(peerNetId);
-            }
-        }
+        private LanConnectNativePeerDisconnectDecision ObserveNativePeerDisconnected(ulong peerNetId) =>
+            _nativePeerFlowLifecycle.ObservePeerDisconnected(peerNetId);
 
         public void OnClientDisconnected(ulong _, NetErrorInfo __)
         {
@@ -3837,12 +3829,22 @@ internal sealed partial class LanConnectLobbyRuntime :
             {
                 _connectedPeerIds.Remove(_);
             }
-            ObserveNativePeerDisconnected(_);
+            LanConnectNativePeerDisconnectDecision disconnectDecision = ObserveNativePeerDisconnected(_);
             _kickTargets.ObserveDisconnected(_.ToString());
             if (ProtocolSelection.Profile == LanConnectProtocolProfile.TailV1)
             {
                 LanConnectTailMessageRuntime.Shared.ObserveHostLobbyDeparture(NetService, _);
-                LanConnectTailMessageRuntime.Shared.ClearNativePeer(NetService, _);
+                if (disconnectDecision.ShouldClearNativePeer)
+                {
+                    LanConnectTailMessageRuntime.Shared.ClearNativePeer(NetService, _);
+                }
+                else
+                {
+                    Log.Info(
+                        $"sts2_lan_connect tail: preserved replacement native flow for peer {_} on stale disconnect " +
+                        $"(disconnectedGen={disconnectDecision.DisconnectedGeneration?.ToString() ?? "none"}, " +
+                        $"preparedGen={disconnectDecision.PreservedPreparedGeneration?.ToString() ?? "none"}).");
+                }
             }
             if (LanConnectLobbyRuntime.Instance != null)
             {

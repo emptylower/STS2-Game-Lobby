@@ -516,6 +516,7 @@ internal sealed partial class LanConnectRoomChatOverlay : CanvasLayer
 
         Control toggleWrap = new()
         {
+            Name = "RoomChatToggleWrap",
             CustomMinimumSize = new Vector2(ToggleBubbleDiameter, ToggleBubbleDiameter),
             MouseFilter = Control.MouseFilterEnum.Ignore
         };
