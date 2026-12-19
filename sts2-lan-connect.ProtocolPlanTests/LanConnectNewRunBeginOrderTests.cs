@@ -24,9 +24,6 @@ public sealed class LanConnectNewRunBeginOrderTests
     private const BindingFlags AllFlags =
         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
 
-    private static readonly object ModelInitLock = new();
-    private static bool _modelsInitialized;
-
     private static readonly MethodInfo StartRunLobbyCtorPostfixMethod =
         typeof(LanConnectLobbyCapacityPatches).GetMethod("StartRunLobbyCtorPostfix", AllFlags)!;
     private static readonly MethodInfo BeginRunForAllPlayersPrefixMethod =
@@ -719,35 +716,13 @@ public sealed class LanConnectNewRunBeginOrderTests
         }
     }
 
-    private static void EnsureGameModelsInitialized()
-    {
-        lock (ModelInitLock)
-        {
-            if (_modelsInitialized)
-            {
-                return;
-            }
-
-            // MegaCrit.Sts2.Core.Logging.Log writes via Godot GD.Print, which is unavailable in xUnit.
-            Harmony logSuppressor = new("sts2_lan_connect.tests.newrun-log-suppressor");
-            MethodInfo suppress = typeof(LanConnectNewRunBeginOrderTests)
-                .GetMethod(nameof(SuppressGodotLog), AllFlags)!;
-            foreach (MethodInfo method in typeof(Log).GetMethods(BindingFlags.Public | BindingFlags.Static)
-                         .Where(static m => m.ReturnType == typeof(void)
-                                            && m.GetParameters().FirstOrDefault()?.ParameterType == typeof(string)))
-            {
-                logSuppressor.Patch(method, prefix: new HarmonyMethod(suppress));
-            }
-
-            MegaCrit.Sts2.Core.Modding.AssemblyInfo.Init();
-            ModelDb.Init([typeof(Ironclad), typeof(Silent), typeof(Defect), typeof(Necrobinder), typeof(Regent)]);
-            ModelIdSerializationCache.Init();
-            ModelDb.InitIds();
-            _modelsInitialized = true;
-        }
-    }
-
-    private static bool SuppressGodotLog() => false;
+    private static void EnsureGameModelsInitialized() =>
+        LanConnectTestModelDb.EnsureRegistered(
+            typeof(Ironclad),
+            typeof(Silent),
+            typeof(Defect),
+            typeof(Necrobinder),
+            typeof(Regent));
 
     private sealed class BeginRunHarnessScope : IDisposable
     {

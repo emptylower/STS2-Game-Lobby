@@ -2,6 +2,9 @@ using Godot;
 using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Exceptions;
+using System.Collections.Concurrent;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -400,6 +403,76 @@ internal sealed class LanConnectItemModelResolver
     }
 }
 
+internal static class LanConnectCardUpgradeCompatibility
+{
+    private static readonly ConcurrentDictionary<Type, Action<object>> UpgradeInternalInvokers = new();
+
+    internal static void InvokeUpgradeInternal(object cardCopy)
+    {
+        ArgumentNullException.ThrowIfNull(cardCopy);
+        Action<object> invoker = UpgradeInternalInvokers.GetOrAdd(
+            cardCopy.GetType(),
+            static cardType => ResolveUpgradeInternalInvoker(cardType));
+        invoker(cardCopy);
+    }
+
+    private static Action<object> ResolveUpgradeInternalInvoker(Type cardType)
+    {
+        // Game 0.114/0.115 replaced CardModel.UpgradeInternal() with UpgradeInternal(bool silent = false).
+        // Resolve the runtime signature dynamically so the compiled DLL has no direct MemberRef to the
+        // removed parameterless overload and invokes UpgradeInternal(false) on newer game builds.
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        MethodInfo? withSilent = FindUpgradeInternalMethod(cardType, flags, [typeof(bool)]);
+        if (withSilent != null)
+        {
+            return instance => InvokeUnwrapped(withSilent, instance, [false]);
+        }
+
+        MethodInfo? parameterless = FindUpgradeInternalMethod(cardType, flags, Type.EmptyTypes);
+        if (parameterless != null)
+        {
+            return instance => InvokeUnwrapped(parameterless, instance, null);
+        }
+
+        throw new MissingMethodException(cardType.FullName, "UpgradeInternal");
+    }
+
+    private static MethodInfo? FindUpgradeInternalMethod(
+        Type type,
+        BindingFlags flags,
+        Type[] parameterTypes)
+    {
+        for (Type? current = type; current != null; current = current.BaseType)
+        {
+            MethodInfo? match = current.GetMethod(
+                "UpgradeInternal",
+                flags | BindingFlags.DeclaredOnly,
+                binder: null,
+                types: parameterTypes,
+                modifiers: null);
+            if (match != null)
+            {
+                return match;
+            }
+        }
+
+        return null;
+    }
+
+    private static void InvokeUnwrapped(MethodInfo method, object instance, object?[]? args)
+    {
+        try
+        {
+            _ = method.Invoke(instance, args);
+        }
+        catch (TargetInvocationException exception) when (exception.InnerException != null)
+        {
+            ExceptionDispatchInfo.Capture(exception.InnerException).Throw();
+            throw;
+        }
+    }
+}
+
 internal sealed class LanConnectProductionModelDbPort : ILanConnectModelDbPort
 {
     public object DeserializeModelId(string value) => ModelId.Deserialize(value);
@@ -429,7 +502,7 @@ internal sealed class LanConnectProductionModelDbPort : ILanConnectModelDbPort
         CardModel copy = ((CardModel)card).ToMutable();
         for (int level = 0; level < upgradeLevel; level++)
         {
-            copy.UpgradeInternal();
+            LanConnectCardUpgradeCompatibility.InvokeUpgradeInternal(copy);
             copy.FinalizeUpgradeInternal();
         }
         return copy;

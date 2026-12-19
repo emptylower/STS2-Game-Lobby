@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Daily;
@@ -23,6 +24,30 @@ using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Saves.Runs;
 
 namespace Sts2LanConnect.Scripts;
+
+internal enum LanConnectAbandonRunStatus
+{
+    Completed,
+    CompletedWithMetricsError,
+    Cancelled,
+    LoadFailed,
+    BackupFailed,
+    DeleteFailed
+}
+
+internal sealed record LanConnectAbandonRunResult(
+    LanConnectAbandonRunStatus Status,
+    string BackupPath,
+    bool BackupVerifiedReadable,
+    int? CapturedDreadStreak,
+    bool ProgressUpdated,
+    bool HistoryWritten,
+    bool DailyScoreSubmitted,
+    bool SaveDeleted,
+    bool BindingRemoved,
+    string? MetricsFailureStage,
+    Exception? MetricsException,
+    string? ErrorMessage);
 
 internal static class LanConnectMultiplayerSaveCompatibility
 {
@@ -282,76 +307,262 @@ internal static class LanConnectMultiplayerSaveCompatibility
 
     public static async Task AbandonCurrentRunAsync(NMultiplayerSubmenu submenu)
     {
-        if (!await ConfirmPermanentAbandonAsync(submenu))
-        {
-            return;
-        }
-
-        if (!TryLoadSafeCurrentRun(out SerializableRun? run, out string failureReason) || run == null)
-        {
-            Log.Error($"ERROR: Refusing to delete unreadable multiplayer save: {failureReason}");
-            GD.Print($"sts2_lan_connect save_compat: abandon blocked because save load failed reason={failureReason}");
-            LanConnectPopupUtil.ShowInfo("无法安全读取当前多人存档，因此没有执行删除。请先复制调试报告并联系开发者。");
-            return;
-        }
-
-        string sourceSavePath = ProjectSettings.GlobalizePath(
-            SaveManager.Instance.GetProfileScopedPath(Path.Combine("saves", "current_run_mp.save")));
-        string backupRoot = Path.Combine(LanConnectPaths.ResolveWritableDataDirectory(), "save-backups");
-        if (!LanConnectSaveBackup.TryCreate(
-                sourceSavePath,
-                backupRoot,
-                SaveManager.Instance.CurrentProfileId,
-                DateTimeOffset.UtcNow,
-                out string backupPath,
-                out string backupError))
-        {
-            Log.Error($"ERROR: Refusing to delete multiplayer save because backup failed: {backupError}");
-            GD.Print($"sts2_lan_connect save_compat: abandon blocked because backup failed source={sourceSavePath}, reason={backupError}");
-            LanConnectPopupUtil.ShowInfo($"删除前备份失败，因此没有删除存档。\n原因：{backupError}");
-            return;
-        }
-
-        GD.Print($"sts2_lan_connect save_compat: abandon backup created path={backupPath}");
-        try
-        {
-            UpdateProgressWithAbandonedRun(SaveManager.Instance, run);
-            RunHistoryUtilities.CreateRunHistoryEntry(run, victory: false, isAbandoned: true, run.PlatformType);
-            if (run.DailyTime.HasValue)
+        _ = await ExecuteSafeAbandonAsync(
+            confirmAbandonAsync: () => ConfirmPermanentAbandonAsync(submenu),
+            tryLoadRun: static () =>
             {
+                bool loaded = TryLoadSafeCurrentRun(out SerializableRun? loadedRun, out string reason);
+                return (loaded, loadedRun, reason);
+            },
+            tryCreateBackup: static () =>
+            {
+                string sourceSavePath = ProjectSettings.GlobalizePath(
+                    SaveManager.Instance.GetProfileScopedPath(Path.Combine("saves", "current_run_mp.save")));
+                string backupRoot = Path.Combine(LanConnectPaths.ResolveWritableDataDirectory(), "save-backups");
+                bool created = LanConnectSaveBackup.TryCreate(
+                    sourceSavePath,
+                    backupRoot,
+                    SaveManager.Instance.CurrentProfileId,
+                    DateTimeOffset.UtcNow,
+                    out string path,
+                    out string error);
+                return (created, path, sourceSavePath, error);
+            },
+            verifyBackupReadable: static backupPath =>
+                LanConnectSaveBackup.TryVerifyReadable(backupPath, expectedLength: null, out _),
+            saveManager: SaveManager.Instance,
+            getPlatform: static run => run.PlatformType,
+            runHistoryUtilitiesType: typeof(RunHistoryUtilities),
+            ascensionHelperType: typeof(AscensionHelper),
+            uploadDailyScore: static run =>
+            {
+                if (!run.DailyTime.HasValue)
+                {
+                    return false;
+                }
+
                 int score = ScoreUtility.CalculateScore(run, won: false);
                 _ = TaskHelper.RunSafely(DailyRunUtility.UploadScore(run.DailyTime.Value, score, run.Players));
+                return true;
+            },
+            deleteCurrentRun: static () => SaveManager.Instance.DeleteCurrentMultiplayerRun(),
+            buildSaveKey: LanConnectMultiplayerSaveRoomBinding.BuildSaveKey,
+            removeSaveRoomBinding: LanConnectConfig.RemoveSaveRoomBinding,
+            refreshUi: () => submenu.Call(NMultiplayerSubmenu.MethodName.UpdateButtons),
+            showInfo: LanConnectPopupUtil.ShowInfo,
+            logError: static message => Log.Error(message),
+            logWarn: static message => Log.Warn(message),
+            logInfo: static message => GD.Print(message));
+    }
+
+    internal static async Task<LanConnectAbandonRunResult> ExecuteSafeAbandonAsync<TRun>(
+        Func<Task<bool>> confirmAbandonAsync,
+        Func<(bool Success, TRun? Run, string FailureReason)> tryLoadRun,
+        Func<(bool Success, string BackupPath, string SourceSavePath, string BackupError)> tryCreateBackup,
+        Func<string, bool> verifyBackupReadable,
+        object saveManager,
+        Func<TRun, object> getPlatform,
+        Type runHistoryUtilitiesType,
+        Type ascensionHelperType,
+        Func<TRun, bool> uploadDailyScore,
+        Action deleteCurrentRun,
+        Func<TRun, string> buildSaveKey,
+        Func<string, bool> removeSaveRoomBinding,
+        Action refreshUi,
+        Action<string> showInfo,
+        Action<string> logError,
+        Action<string> logWarn,
+        Action<string> logInfo)
+        where TRun : class
+    {
+        if (!await confirmAbandonAsync())
+        {
+            return new LanConnectAbandonRunResult(
+                LanConnectAbandonRunStatus.Cancelled,
+                string.Empty,
+                BackupVerifiedReadable: false,
+                CapturedDreadStreak: null,
+                ProgressUpdated: false,
+                HistoryWritten: false,
+                DailyScoreSubmitted: false,
+                SaveDeleted: false,
+                BindingRemoved: false,
+                MetricsFailureStage: null,
+                MetricsException: null,
+                ErrorMessage: null);
+        }
+
+        (bool loadSuccess, TRun? run, string failureReason) = tryLoadRun();
+        if (!loadSuccess || run == null)
+        {
+            logError($"ERROR: Refusing to delete unreadable multiplayer save: {failureReason}");
+            logInfo($"sts2_lan_connect save_compat: abandon blocked because save load failed reason={failureReason}");
+            showInfo("无法安全读取当前多人存档，因此没有执行删除。请先复制调试报告并联系开发者。");
+            return new LanConnectAbandonRunResult(
+                LanConnectAbandonRunStatus.LoadFailed,
+                string.Empty,
+                BackupVerifiedReadable: false,
+                CapturedDreadStreak: null,
+                ProgressUpdated: false,
+                HistoryWritten: false,
+                DailyScoreSubmitted: false,
+                SaveDeleted: false,
+                BindingRemoved: false,
+                MetricsFailureStage: null,
+                MetricsException: null,
+                ErrorMessage: failureReason);
+        }
+
+        (bool backupCreated, string backupPath, string sourceSavePath, string backupError) = tryCreateBackup();
+        bool backupReadable = backupCreated && verifyBackupReadable(backupPath);
+        if (!backupCreated || !backupReadable)
+        {
+            string effectiveError = !backupCreated
+                ? backupError
+                : "备份文件已创建但无法通过可读性校验。";
+            logError($"ERROR: Refusing to delete multiplayer save because backup failed: {effectiveError}");
+            logInfo($"sts2_lan_connect save_compat: abandon blocked because backup failed source={sourceSavePath}, reason={effectiveError}");
+            showInfo($"删除前备份失败，因此没有删除存档。\n原因：{effectiveError}");
+            return new LanConnectAbandonRunResult(
+                LanConnectAbandonRunStatus.BackupFailed,
+                backupPath,
+                BackupVerifiedReadable: false,
+                CapturedDreadStreak: null,
+                ProgressUpdated: false,
+                HistoryWritten: false,
+                DailyScoreSubmitted: false,
+                SaveDeleted: false,
+                BindingRemoved: false,
+                MetricsFailureStage: null,
+                MetricsException: null,
+                ErrorMessage: effectiveError);
+        }
+
+        logInfo($"sts2_lan_connect save_compat: abandon backup created path={backupPath}");
+
+        int? capturedDreadStreak = null;
+        bool progressUpdated = false;
+        bool historyWritten = false;
+        bool dailyScoreSubmitted = false;
+        string? metricsFailureStage = null;
+        Exception? metricsException = null;
+        string currentStage = "api_resolve";
+
+        try
+        {
+            object platform = getPlatform(run);
+            MethodInfo progressMethod = ResolveUpdateProgressMethod(saveManager.GetType(), run);
+            MethodInfo historyMethod = ResolveRunHistoryEntryMethod(
+                runHistoryUtilitiesType,
+                run.GetType(),
+                platform.GetType(),
+                out bool requiresDreadStreak);
+
+            if (requiresDreadStreak)
+            {
+                currentStage = "dread_streak";
+                // Game 0.115 resets CurrentMultiplayerDreadWinStreak inside UpdateProgressWithRunData(run, false).
+                // Capture dreadStreak before updating progress so abandoned run history records the pre-reset streak.
+                capturedDreadStreak = ResolveDreadStreakBeforeProgressUpdate(ascensionHelperType, run, logWarn);
             }
+
+            currentStage = "progress_update";
+            InvokeUnwrapped(progressMethod, saveManager, [run, false]);
+            progressUpdated = true;
+
+            currentStage = "run_history";
+            object[] historyArgs = requiresDreadStreak
+                ? [run, false, true, capturedDreadStreak!.Value, platform]
+                : [run, false, true, platform];
+            InvokeUnwrapped(historyMethod, instance: null, historyArgs);
+            historyWritten = true;
+
+            currentStage = "daily_score";
+            dailyScoreSubmitted = uploadDailyScore(run);
         }
         catch (Exception ex)
         {
-            Log.Error($"ERROR: Failed to upload run history/metrics: {ex}");
+            metricsFailureStage = currentStage;
+            metricsException = ex;
+            logError($"ERROR: Failed to upload run history/metrics (stage={currentStage}): {ex}");
         }
 
         try
         {
-            SaveManager.Instance.DeleteCurrentMultiplayerRun();
+            deleteCurrentRun();
         }
         catch (Exception ex)
         {
-            Log.Error($"ERROR: Failed to delete multiplayer save after backup: {ex}");
-            LanConnectPopupUtil.ShowInfo($"存档删除失败；备份仍保留在：\n{backupPath}");
-            return;
+            logError($"ERROR: Failed to delete multiplayer save after backup: {ex}");
+            showInfo($"存档删除失败；备份仍保留在：\n{backupPath}");
+            return new LanConnectAbandonRunResult(
+                LanConnectAbandonRunStatus.DeleteFailed,
+                backupPath,
+                BackupVerifiedReadable: true,
+                CapturedDreadStreak: capturedDreadStreak,
+                ProgressUpdated: progressUpdated,
+                HistoryWritten: historyWritten,
+                DailyScoreSubmitted: dailyScoreSubmitted,
+                SaveDeleted: false,
+                BindingRemoved: false,
+                MetricsFailureStage: metricsFailureStage,
+                MetricsException: metricsException,
+                ErrorMessage: ex.Message);
         }
 
-        string saveKey = LanConnectMultiplayerSaveRoomBinding.BuildSaveKey(run);
-        bool removedBinding = LanConnectConfig.RemoveSaveRoomBinding(saveKey);
-        GD.Print(
-            $"sts2_lan_connect save_compat: abandon completed removedBinding={removedBinding}, saveKey={saveKey}, backupPath={backupPath}");
-        submenu.Call(NMultiplayerSubmenu.MethodName.UpdateButtons);
-        LanConnectPopupUtil.ShowInfo($"多人存档已放弃。删除前备份保存在：\n{backupPath}");
+        string saveKey = buildSaveKey(run);
+        bool removedBinding = removeSaveRoomBinding(saveKey);
+        if (metricsException == null)
+        {
+            logInfo(
+                $"sts2_lan_connect save_compat: abandon completed removedBinding={removedBinding}, saveKey={saveKey}, backupPath={backupPath}, dreadStreak={capturedDreadStreak?.ToString() ?? "n/a"}");
+            refreshUi();
+            showInfo($"多人存档已放弃。删除前备份保存在：\n{backupPath}");
+            return new LanConnectAbandonRunResult(
+                LanConnectAbandonRunStatus.Completed,
+                backupPath,
+                BackupVerifiedReadable: true,
+                CapturedDreadStreak: capturedDreadStreak,
+                ProgressUpdated: progressUpdated,
+                HistoryWritten: historyWritten,
+                DailyScoreSubmitted: dailyScoreSubmitted,
+                SaveDeleted: true,
+                BindingRemoved: removedBinding,
+                MetricsFailureStage: null,
+                MetricsException: null,
+                ErrorMessage: null);
+        }
+
+        logWarn(
+            $"sts2_lan_connect save_compat: abandon completed with metrics error stage={metricsFailureStage}, progressUpdated={progressUpdated}, historyWritten={historyWritten}, removedBinding={removedBinding}, saveKey={saveKey}, backupPath={backupPath}");
+        refreshUi();
+        showInfo($"多人存档已放弃，但历史记录或进度上报出现异常（阶段：{metricsFailureStage}，详见日志）。删除前备份保存在：\n{backupPath}");
+        return new LanConnectAbandonRunResult(
+            LanConnectAbandonRunStatus.CompletedWithMetricsError,
+            backupPath,
+            BackupVerifiedReadable: true,
+            CapturedDreadStreak: capturedDreadStreak,
+            ProgressUpdated: progressUpdated,
+            HistoryWritten: historyWritten,
+            DailyScoreSubmitted: dailyScoreSubmitted,
+            SaveDeleted: true,
+            BindingRemoved: removedBinding,
+            MetricsFailureStage: metricsFailureStage,
+            MetricsException: metricsException,
+            ErrorMessage: metricsException.Message);
     }
 
     internal static void UpdateProgressWithAbandonedRun(object saveManager, object run)
     {
+        MethodInfo method = ResolveUpdateProgressMethod(saveManager.GetType(), run);
+        InvokeUnwrapped(method, saveManager, [run, false]);
+    }
+
+    internal static MethodInfo ResolveUpdateProgressMethod(Type saveManagerType, object run)
+    {
         // 0.113 changed the return type from void to PostRunProgressUpdateResult.
         // Resolve the unchanged arguments at runtime so either ABI can record a loss.
-        MethodInfo method = saveManager.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+        return saveManagerType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .SingleOrDefault(candidate =>
             {
                 ParameterInfo[] parameters = candidate.GetParameters();
@@ -359,8 +570,94 @@ internal static class LanConnectMultiplayerSaveCompatibility
                     && parameters.Length == 2
                     && parameters[0].ParameterType.IsInstanceOfType(run)
                     && parameters[1].ParameterType == typeof(bool);
-            }) ?? throw new MissingMethodException(saveManager.GetType().FullName, "UpdateProgressWithRunData");
-        _ = method.Invoke(saveManager, [run, false]);
+            }) ?? throw new MissingMethodException(saveManagerType.FullName, "UpdateProgressWithRunData");
+    }
+
+    internal static MethodInfo ResolveRunHistoryEntryMethod(
+        Type runHistoryUtilitiesType,
+        Type runType,
+        Type platformType,
+        out bool requiresDreadStreak)
+    {
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        MethodInfo[] candidates = runHistoryUtilitiesType.GetMethods(flags)
+            .Where(static candidate => candidate.Name == "CreateRunHistoryEntry")
+            .ToArray();
+
+        // 0.115+ signature: CreateRunHistoryEntry(SerializableRun, bool, bool, int dreadStreak, PlatformType)
+        MethodInfo? fiveArg = candidates.SingleOrDefault(candidate =>
+        {
+            ParameterInfo[] p = candidate.GetParameters();
+            return p.Length == 5
+                && p[0].ParameterType.IsAssignableFrom(runType)
+                && p[1].ParameterType == typeof(bool)
+                && p[2].ParameterType == typeof(bool)
+                && p[3].ParameterType == typeof(int)
+                && p[4].ParameterType.IsAssignableFrom(platformType);
+        });
+        if (fiveArg != null)
+        {
+            requiresDreadStreak = true;
+            return fiveArg;
+        }
+
+        // 0.113/0.114 signature: CreateRunHistoryEntry(SerializableRun, bool, bool, PlatformType)
+        MethodInfo? fourArg = candidates.SingleOrDefault(candidate =>
+        {
+            ParameterInfo[] p = candidate.GetParameters();
+            return p.Length == 4
+                && p[0].ParameterType.IsAssignableFrom(runType)
+                && p[1].ParameterType == typeof(bool)
+                && p[2].ParameterType == typeof(bool)
+                && p[3].ParameterType.IsAssignableFrom(platformType);
+        });
+        if (fourArg != null)
+        {
+            requiresDreadStreak = false;
+            return fourArg;
+        }
+
+        requiresDreadStreak = false;
+        throw new MissingMethodException(runHistoryUtilitiesType.FullName, "CreateRunHistoryEntry");
+    }
+
+    internal static int ResolveDreadStreakBeforeProgressUpdate(
+        Type ascensionHelperType,
+        object run,
+        Action<string>? logWarn = null)
+    {
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        MethodInfo? getDreadStreak = ascensionHelperType.GetMethods(flags)
+            .SingleOrDefault(candidate =>
+            {
+                ParameterInfo[] p = candidate.GetParameters();
+                return candidate.Name == "GetDreadStreak"
+                    && p.Length == 1
+                    && p[0].ParameterType.IsInstanceOfType(run)
+                    && candidate.ReturnType == typeof(int);
+            });
+        if (getDreadStreak != null)
+        {
+            object? value = InvokeUnwrapped(getDreadStreak, instance: null, [run]);
+            return value is int streak ? streak : 0;
+        }
+
+        logWarn?.Invoke(
+            $"sts2_lan_connect save_compat: {ascensionHelperType.FullName}.GetDreadStreak({run.GetType().Name}) not found; defaulting dreadStreak=0 for 5-arg CreateRunHistoryEntry.");
+        return 0;
+    }
+
+    private static object? InvokeUnwrapped(MethodInfo method, object? instance, object?[]? args)
+    {
+        try
+        {
+            return method.Invoke(instance, args);
+        }
+        catch (TargetInvocationException exception) when (exception.InnerException != null)
+        {
+            ExceptionDispatchInfo.Capture(exception.InnerException).Throw();
+            throw;
+        }
     }
 
     private static async Task<bool> ConfirmPermanentAbandonAsync(NMultiplayerSubmenu submenu)

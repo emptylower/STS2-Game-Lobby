@@ -46,13 +46,53 @@ internal static class LanConnectSaveBackup
                 collision++;
             }
 
+            long sourceLength = new FileInfo(sourcePath).Length;
             File.Copy(sourcePath, backupPath, overwrite: false);
+            if (!TryVerifyReadable(backupPath, sourceLength, out string verifyError))
+            {
+                backupPath = string.Empty;
+                error = verifyError;
+                return false;
+            }
             return true;
         }
         catch (Exception ex)
         {
             backupPath = string.Empty;
             error = ex.Message;
+            return false;
+        }
+    }
+
+    internal static bool TryVerifyReadable(string backupPath, long? expectedLength, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(backupPath) || !File.Exists(backupPath))
+            {
+                error = "备份文件创建后无法读取。";
+                return false;
+            }
+
+            using FileStream stream = File.OpenRead(backupPath);
+            if (expectedLength.HasValue && stream.Length != expectedLength.Value)
+            {
+                error = $"备份文件长度异常（期望 {expectedLength.Value} 字节，实际 {stream.Length} 字节）。";
+                return false;
+            }
+
+            if (stream.Length > 0 && stream.ReadByte() < 0)
+            {
+                error = "备份文件读取校验失败。";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"备份文件读取校验失败：{ex.Message}";
             return false;
         }
     }
