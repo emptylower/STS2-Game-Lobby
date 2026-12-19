@@ -13,7 +13,8 @@
   - 通过 3 人同一份存档对照实机复现确认：正式版 `v0.6.4` 在续局／房管重开时，原生 `ClientLoadJoinResponseMessage` 玩家列表按当前重进到达顺序排列，与 Tail 扩展帧按存档槽位排列的名册顺序不一致，导致逆序后加入的客机触发 `ModMismatch` 断开；按首次入房顺序加入则侥幸通过。
   - 本版在发送 `LoadJoin` 响应副本前按存档实际槽位重排并保持玩家标志随身份对应，同时不修改大厅共享列表。
 - **#48 同成员离开重进后开局**：
-  - 细化 Tail 挂起扩展帧在 writer reset 时的清理日志（区分发送前清理 `cleared_before_any_transport` 与发送后常规清理 `cleared_after_transport`），快速重连时显式替换旧流状态，避免旧流干扰并补齐多轮离开重进回归测试。
+  - 细化 Tail 挂起扩展帧在 writer reset 时的清理日志，实际日志可按原文片段检索：发送前清理为 `cleared by writer reset before any transport`（示例结尾 `(processedPeers=0).`），发送后常规清理为 `cleared by writer reset after transport`（示例结尾 `(processedPeers=2).`）。其中 `processedPeers` 仅表示本端发送循环已处理的 peer 数量，会随房间内处理的 peer 数变化，**不代表对端已确认收到**；旧版笼统的 reset 日志也不足以单独证明丢包。
+  - 快速重连时显式替换旧流状态，避免旧流干扰并补齐多轮离开重进回归测试。
 - **#46 减员后立即开局**：
   - 引入认证原生离开通知与准备房名册更新，避免准备房成员离开后立即开局因名册不一致被拒；运行中掉线继续不套用准备房减员规则。
 - **#44 游戏 0.113 容量构造兼容**：
