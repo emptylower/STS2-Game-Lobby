@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
@@ -19,6 +20,8 @@ internal static class LanConnectLobbyCapacityPatches
     private static readonly FieldInfo? MaxPlayersField =
         AccessTools.Field(typeof(StartRunLobby), "_maxPlayers")
         ?? AccessTools.Field(typeof(StartRunLobby), "<MaxPlayers>k__BackingField");
+    private static readonly FieldInfo? IsBeginningRunField =
+        AccessTools.Field(typeof(StartRunLobby), "_isBeginningRun");
 
     public static void ApplyHostProtocolGuards(Harmony harmony)
     {
@@ -82,6 +85,16 @@ internal static class LanConnectLobbyCapacityPatches
         TrySafePatch(harmony, handleJoin, "HandleClientLobbyJoinRequestMessage",
             ref applied, ref skipped, ref failed,
             prefix: new HarmonyMethod(typeof(LanConnectLobbyCapacityPatches), nameof(SyncMaxPlayersPrefix)));
+
+        MethodInfo? beginRun = AccessTools.Method(typeof(StartRunLobby), "BeginRunForAllPlayers");
+        TrySafePatch(harmony, beginRun, "StartRunLobby.BeginRunForAllPlayers",
+            ref applied, ref skipped, ref failed,
+            prefix: new HarmonyMethod(
+                typeof(LanConnectLobbyCapacityPatches),
+                nameof(BeginRunForAllPlayersPrefix))
+            {
+                priority = Priority.First
+            });
 
         Log.Info($"sts2_lan_connect gameplay: lobby capacity patches applied={applied}, skipped={skipped}, failed={failed}.");
     }
@@ -372,6 +385,93 @@ internal static class LanConnectLobbyCapacityPatches
         {
             MaxPlayersField.SetValue(__instance, effective);
         }
+    }
+
+    private static void BeginRunForAllPlayersPrefix(StartRunLobby __instance)
+    {
+        _ = CanonicalizeTailBeginRunPlayersIfNeeded(__instance);
+    }
+
+    internal static bool CanonicalizeTailBeginRunPlayersIfNeeded(StartRunLobby? lobby)
+    {
+        if (lobby == null || lobby.NetService?.Type != NetGameType.Host)
+        {
+            return false;
+        }
+
+        if (IsBeginningRunField?.GetValue(lobby) is true)
+        {
+            return false;
+        }
+
+        LanConnectSessionProtocolSnapshot snapshot = LanConnectSessionProtocolState.Shared.Current;
+        if (!snapshot.IsActive
+            || snapshot.Role != LanConnectSessionProtocolRole.Host
+            || snapshot.Selection?.Profile != LanConnectProtocolProfile.TailV1)
+        {
+            return false;
+        }
+
+        return CanonicalizeTailBeginRunPlayers(lobby.Players);
+    }
+
+    internal static bool CanonicalizeTailBeginRunPlayers(List<StartRunLobbyPlayer>? players)
+    {
+        if (players == null
+            || players.Count < LanConnectConstants.ProtocolMinPlayers
+            || players.Count > LanConnectConstants.ProtocolMaxPlayers)
+        {
+            return false;
+        }
+
+        HashSet<ulong> seenIds = [];
+        HashSet<int> seenSlots = [];
+        bool alreadyOrdered = true;
+        for (int index = 0; index < players.Count; index++)
+        {
+            StartRunLobbyPlayer current = players[index];
+            if (current.slotId < 0
+                || current.slotId >= LanConnectConstants.ProtocolMaxPlayers
+                || !seenIds.Add(current.id)
+                || !seenSlots.Add(current.slotId))
+            {
+                // Leave invalid rosters untouched so Tail's projection validation rejects them.
+                return false;
+            }
+
+            if (index > 0 && CompareBeginRunPlayers(players[index - 1], current) > 0)
+            {
+                alreadyOrdered = false;
+            }
+        }
+
+        if (alreadyOrdered)
+        {
+            return false;
+        }
+
+        // In-place insertion sort (2..8 players) avoids generating a cached Comparison<StartRunLobbyPlayer>
+        // delegate field (<>O), keeping StartRunLobbyPlayer out of type-load-level metadata references.
+        for (int i = 1; i < players.Count; i++)
+        {
+            StartRunLobbyPlayer candidate = players[i];
+            int j = i - 1;
+            while (j >= 0 && CompareBeginRunPlayers(players[j], candidate) > 0)
+            {
+                players[j + 1] = players[j];
+                j--;
+            }
+
+            players[j + 1] = candidate;
+        }
+
+        return true;
+    }
+
+    private static int CompareBeginRunPlayers(StartRunLobbyPlayer left, StartRunLobbyPlayer right)
+    {
+        int slotCompare = left.slotId.CompareTo(right.slotId);
+        return slotCompare != 0 ? slotCompare : left.id.CompareTo(right.id);
     }
 
     private static int GetMaxPlayers(StartRunLobby lobby)
