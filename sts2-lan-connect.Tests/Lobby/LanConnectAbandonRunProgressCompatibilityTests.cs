@@ -95,12 +95,14 @@ public sealed class LanConnectAbandonRunProgressCompatibilityTests : IDisposable
         Assert.Equal(FakePlatform.Steam, FakeFourArgHistory.LastPlatform);
     }
 
-    [Fact]
-    public async Task Scenario_53B_game_0115_five_arg_history_captures_nonzero_dread_streak_before_progress_reset()
+    [Theory]
+    [InlineData(7)]
+    [InlineData(0)]
+    public async Task Scenario_53B_game_0115_five_arg_history_captures_exact_dread_streak_before_progress_reset(int initialStreak)
     {
-        (string savePath, string backupRoot) = CreateIsolatedSave("0115-dread-save-bytes");
+        (string savePath, string backupRoot) = CreateIsolatedSave($"0115-dread-save-bytes-{initialStreak}");
         List<string> callOrder = [];
-        DreadResettingSaveManager saveManager = new(initialStreak: 7, callOrder);
+        DreadResettingSaveManager saveManager = new(initialStreak, callOrder);
         FakeRun run = new() { Platform = FakePlatform.Steam, HasDailyTime = true };
         FakeFiveArgHistory.Reset(callOrder);
         FakeDreadStreakHelper.Configure(saveManager, callOrder);
@@ -132,11 +134,11 @@ public sealed class LanConnectAbandonRunProgressCompatibilityTests : IDisposable
                 callOrder.Add("delete_save");
                 File.Delete(savePath);
             },
-            buildSaveKey: _ => "save-key-0115",
+            buildSaveKey: _ => $"save-key-0115-{initialStreak}",
             removeSaveRoomBinding: key =>
             {
                 callOrder.Add("remove_binding");
-                bindingRemoved = key == "save-key-0115";
+                bindingRemoved = key == $"save-key-0115-{initialStreak}";
                 return bindingRemoved;
             },
             refreshUi: () =>
@@ -150,9 +152,9 @@ public sealed class LanConnectAbandonRunProgressCompatibilityTests : IDisposable
             logInfo: _ => { });
 
         Assert.Equal(LanConnectAbandonRunStatus.Completed, result.Status);
-        Assert.Equal(7, result.CapturedDreadStreak);
+        Assert.Equal(initialStreak, result.CapturedDreadStreak);
         Assert.Equal(0, saveManager.CurrentMultiplayerDreadWinStreak);
-        Assert.Equal(7, FakeFiveArgHistory.LastDreadStreak);
+        Assert.Equal(initialStreak, FakeFiveArgHistory.LastDreadStreak);
         Assert.Same(run, FakeFiveArgHistory.LastRun);
         Assert.False(FakeFiveArgHistory.LastVictory);
         Assert.True(FakeFiveArgHistory.LastAbandoned);
@@ -161,7 +163,7 @@ public sealed class LanConnectAbandonRunProgressCompatibilityTests : IDisposable
             ["get_dread_streak", "update_progress", "create_history", "daily_score", "delete_save", "remove_binding", "refresh_ui"],
             callOrder);
         Assert.True(File.Exists(result.BackupPath));
-        Assert.Equal("0115-dread-save-bytes", File.ReadAllText(result.BackupPath));
+        Assert.Equal($"0115-dread-save-bytes-{initialStreak}", File.ReadAllText(result.BackupPath));
         Assert.False(File.Exists(savePath));
         Assert.True(bindingRemoved);
         Assert.True(uiRefreshed);
@@ -169,13 +171,14 @@ public sealed class LanConnectAbandonRunProgressCompatibilityTests : IDisposable
     }
 
     [Fact]
-    public async Task Scenario_53B_five_arg_history_falls_back_to_zero_with_warning_if_GetDreadStreak_is_absent()
+    public async Task Scenario_53B_five_arg_history_aborts_before_progress_when_GetDreadStreak_is_absent_instead_of_faking_zero()
     {
-        (string savePath, string backupRoot) = CreateIsolatedSave("0115-fallback-bytes");
+        (string savePath, string backupRoot) = CreateIsolatedSave("0115-missing-streak-bytes");
         CurrentSaveManager saveManager = new();
         FakeRun run = new() { Platform = FakePlatform.None };
         FakeFiveArgHistory.Reset([]);
-        List<string> warnings = [];
+        bool bindingRemoved = false;
+        List<string> errors = [];
 
         LanConnectAbandonRunResult result = await LanConnectMultiplayerSaveCompatibility.ExecuteSafeAbandonAsync(
             confirmAbandonAsync: () => Task.FromResult(true),
@@ -193,18 +196,27 @@ public sealed class LanConnectAbandonRunProgressCompatibilityTests : IDisposable
             ascensionHelperType: typeof(FakeNoDreadStreakHelper),
             uploadDailyScore: _ => false,
             deleteCurrentRun: () => File.Delete(savePath),
-            buildSaveKey: _ => "save-key-fallback",
-            removeSaveRoomBinding: _ => true,
+            buildSaveKey: _ => "save-key-missing-streak",
+            removeSaveRoomBinding: _ => bindingRemoved = true,
             refreshUi: () => { },
             showInfo: _ => { },
-            logError: _ => { },
-            logWarn: warnings.Add,
+            logError: errors.Add,
+            logWarn: _ => { },
             logInfo: _ => { });
 
-        Assert.Equal(LanConnectAbandonRunStatus.Completed, result.Status);
-        Assert.Equal(0, result.CapturedDreadStreak);
-        Assert.Equal(0, FakeFiveArgHistory.LastDreadStreak);
-        Assert.Contains(warnings, warning => warning.Contains("GetDreadStreak", StringComparison.Ordinal));
+        Assert.Equal(LanConnectAbandonRunStatus.AbortedBeforeProgress, result.Status);
+        Assert.Equal("dread_streak", result.MetricsFailureStage);
+        Assert.IsType<MissingMethodException>(result.MetricsException);
+        Assert.Null(result.CapturedDreadStreak);
+        Assert.False(result.ProgressUpdated);
+        Assert.False(result.HistoryWritten);
+        Assert.False(result.SaveDeleted);
+        Assert.False(bindingRemoved);
+        Assert.Null(saveManager.Run);
+        Assert.Null(FakeFiveArgHistory.LastRun);
+        Assert.True(File.Exists(savePath));
+        Assert.True(File.Exists(result.BackupPath));
+        Assert.NotEmpty(errors);
     }
 
     [Fact]
@@ -412,6 +424,201 @@ public sealed class LanConnectAbandonRunProgressCompatibilityTests : IDisposable
         Assert.False(result.BindingRemoved);
         Assert.False(bindingRemoved);
         Assert.False(uiRefreshed);
+    }
+
+    [Fact]
+    public async Task Scenario_53C_delete_failure_then_retry_does_not_repeat_progress_history_or_daily_score()
+    {
+        (string savePath, string backupRoot) = CreateIsolatedSave("retry-idempotent-save");
+        List<string> callOrder = [];
+        DreadResettingSaveManager saveManager = new(initialStreak: 7, callOrder);
+        FakeRun run = new() { Platform = FakePlatform.Steam, HasDailyTime = true };
+        FakeFiveArgHistory.Reset(callOrder);
+        FakeDreadStreakHelper.Configure(saveManager, callOrder);
+        int dailyCalls = 0;
+        bool bound = true;
+        int refreshes = 0;
+
+        async Task<LanConnectAbandonRunResult> AttemptAsync(bool failDelete) =>
+            await LanConnectMultiplayerSaveCompatibility.ExecuteSafeAbandonAsync(
+                confirmAbandonAsync: () => Task.FromResult(true),
+                tryLoadRun: () => (true, run, string.Empty),
+                tryCreateBackup: () =>
+                {
+                    bool ok = LanConnectSaveBackup.TryCreate(
+                        savePath, backupRoot, profileId: 6, DateTimeOffset.UnixEpoch, out string path, out string err);
+                    return (ok, path, savePath, err);
+                },
+                verifyBackupReadable: path => LanConnectSaveBackup.TryVerifyReadable(path, expectedLength: null, out _),
+                saveManager: saveManager,
+                getPlatform: r => r.Platform,
+                runHistoryUtilitiesType: typeof(FakeFiveArgHistory),
+                ascensionHelperType: typeof(FakeDreadStreakHelper),
+                uploadDailyScore: r =>
+                {
+                    dailyCalls++;
+                    callOrder.Add("daily_score");
+                    return r.HasDailyTime;
+                },
+                deleteCurrentRun: () =>
+                {
+                    callOrder.Add("delete_save");
+                    if (failDelete)
+                    {
+                        throw new IOException("save locked");
+                    }
+                    File.Delete(savePath);
+                },
+                buildSaveKey: _ => "save-key-retry-idempotent",
+                removeSaveRoomBinding: _ =>
+                {
+                    bound = false;
+                    return true;
+                },
+                refreshUi: () => refreshes++,
+                showInfo: _ => { },
+                logError: _ => { },
+                logWarn: _ => { },
+                logInfo: _ => { });
+
+        LanConnectAbandonRunResult first = await AttemptAsync(failDelete: true);
+        Assert.Equal(LanConnectAbandonRunStatus.DeleteFailed, first.Status);
+        Assert.True(File.Exists(savePath));
+        Assert.True(bound);
+        Assert.Equal(0, refreshes);
+        Assert.Equal(7, FakeFiveArgHistory.LastDreadStreak);
+        Assert.Equal(1, dailyCalls);
+
+        LanConnectAbandonRunResult second = await AttemptAsync(failDelete: false);
+        Assert.Equal(LanConnectAbandonRunStatus.Completed, second.Status);
+        Assert.False(File.Exists(savePath));
+        Assert.False(bound);
+        Assert.Equal(1, refreshes);
+        Assert.Equal(1, callOrder.Count(static e => e == "get_dread_streak"));
+        Assert.Equal(1, callOrder.Count(static e => e == "update_progress"));
+        Assert.Equal(1, callOrder.Count(static e => e == "create_history"));
+        Assert.Equal(1, dailyCalls);
+        Assert.Equal(7, FakeFiveArgHistory.LastDreadStreak);
+        Assert.Equal(7, second.CapturedDreadStreak);
+    }
+
+    [Fact]
+    public async Task Scenario_53C_unbind_failure_after_delete_is_contained_refreshes_ui_and_supports_recovery_without_replaying_progress()
+    {
+        (string savePath, string backupRoot) = CreateIsolatedSave("unbind-failure-save");
+        CurrentSaveManager saveManager = new();
+        FakeRun run = new() { Platform = FakePlatform.Steam };
+        FakeFourArgHistory.Reset();
+        bool bound = true;
+        int refreshes = 0;
+        List<string> popups = [];
+
+        LanConnectAbandonRunResult result = await LanConnectMultiplayerSaveCompatibility.ExecuteSafeAbandonAsync(
+            confirmAbandonAsync: () => Task.FromResult(true),
+            tryLoadRun: () => (true, run, string.Empty),
+            tryCreateBackup: () =>
+            {
+                bool ok = LanConnectSaveBackup.TryCreate(
+                    savePath, backupRoot, profileId: 8, DateTimeOffset.UtcNow, out string path, out string err);
+                return (ok, path, savePath, err);
+            },
+            verifyBackupReadable: path => LanConnectSaveBackup.TryVerifyReadable(path, expectedLength: null, out _),
+            saveManager: saveManager,
+            getPlatform: r => r.Platform,
+            runHistoryUtilitiesType: typeof(FakeFourArgHistory),
+            ascensionHelperType: typeof(FakeNoDreadStreakHelper),
+            uploadDailyScore: _ => false,
+            deleteCurrentRun: () => File.Delete(savePath),
+            buildSaveKey: _ => "save-key-unbind-fail",
+            removeSaveRoomBinding: _ => throw new IOException("config write denied"),
+            refreshUi: () => refreshes++,
+            showInfo: popups.Add,
+            logError: _ => { },
+            logWarn: _ => { },
+            logInfo: _ => { });
+
+        Assert.Equal(LanConnectAbandonRunStatus.CompletedWithUnbindError, result.Status);
+        Assert.True(result.SaveDeleted);
+        Assert.False(result.BindingRemoved);
+        Assert.False(File.Exists(savePath));
+        Assert.True(File.Exists(result.BackupPath));
+        Assert.True(bound);
+        Assert.Equal(1, refreshes);
+        Assert.NotEmpty(popups);
+
+        string backupDir = Path.GetDirectoryName(result.BackupPath)!;
+        bool recovered = LanConnectMultiplayerSaveCompatibility.TryCompletePendingAbandonUnbind(
+            backupDir,
+            "save-key-unbind-fail",
+            _ =>
+            {
+                bound = false;
+                return true;
+            },
+            out string recoveryError);
+        Assert.True(recovered, recoveryError);
+        Assert.False(bound);
+    }
+
+    [Fact]
+    public async Task Scenario_53C_backup_tampered_between_create_and_verify_blocks_progress_and_delete()
+    {
+        foreach (string tamper in new[] { "zero", "truncate", "rewrite" })
+        {
+            (string savePath, string backupRoot) = CreateIsolatedSave($"tamper-{tamper}-save");
+            CurrentSaveManager saveManager = new();
+            FakeRun run = new() { Platform = FakePlatform.Steam };
+            bool bound = true;
+
+            LanConnectAbandonRunResult result = await LanConnectMultiplayerSaveCompatibility.ExecuteSafeAbandonAsync(
+                confirmAbandonAsync: () => Task.FromResult(true),
+                tryLoadRun: () => (true, run, string.Empty),
+                tryCreateBackup: () =>
+                {
+                    bool ok = LanConnectSaveBackup.TryCreate(
+                        savePath, backupRoot, profileId: 11, DateTimeOffset.UtcNow, out string path, out string err);
+                    return (ok, path, savePath, err);
+                },
+                verifyBackupReadable: path =>
+                {
+                    byte[] before = File.ReadAllBytes(path);
+                    if (tamper == "zero")
+                    {
+                        File.WriteAllBytes(path, []);
+                    }
+                    else if (tamper == "truncate")
+                    {
+                        File.WriteAllBytes(path, before[..3]);
+                    }
+                    else
+                    {
+                        before[0] ^= 0xFF;
+                        File.WriteAllBytes(path, before);
+                    }
+                    // Even if caller callback blindly returns true, ExecuteSafeAbandonAsync enforces SHA-256 + length integrity.
+                    return true;
+                },
+                saveManager: saveManager,
+                getPlatform: r => r.Platform,
+                runHistoryUtilitiesType: typeof(FakeFourArgHistory),
+                ascensionHelperType: typeof(FakeNoDreadStreakHelper),
+                uploadDailyScore: _ => false,
+                deleteCurrentRun: () => File.Delete(savePath),
+                buildSaveKey: _ => $"save-key-tamper-{tamper}",
+                removeSaveRoomBinding: _ => bound = false,
+                refreshUi: () => { },
+                showInfo: _ => { },
+                logError: _ => { },
+                logWarn: _ => { },
+                logInfo: _ => { });
+
+            Assert.Equal(LanConnectAbandonRunStatus.BackupFailed, result.Status);
+            Assert.Null(saveManager.Run);
+            Assert.False(result.ProgressUpdated);
+            Assert.False(result.SaveDeleted);
+            Assert.True(File.Exists(savePath));
+            Assert.True(bound);
+        }
     }
 
     [Fact]

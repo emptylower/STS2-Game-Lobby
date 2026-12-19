@@ -29,9 +29,12 @@ internal enum LanConnectAbandonRunStatus
 {
     Completed,
     CompletedWithMetricsError,
+    CompletedWithUnbindError,
     Cancelled,
     LoadFailed,
     BackupFailed,
+    AbortedBeforeProgress,
+    ProgressFailed,
     DeleteFailed
 }
 
@@ -47,7 +50,9 @@ internal sealed record LanConnectAbandonRunResult(
     bool BindingRemoved,
     string? MetricsFailureStage,
     Exception? MetricsException,
-    string? ErrorMessage);
+    string? ErrorMessage,
+    string? BackupSourceKind = null,
+    string? BackupSha256 = null);
 
 internal static class LanConnectMultiplayerSaveCompatibility
 {
@@ -307,29 +312,53 @@ internal static class LanConnectMultiplayerSaveCompatibility
 
     public static async Task AbandonCurrentRunAsync(NMultiplayerSubmenu submenu)
     {
+        SerializableRun? loadedForBackup = null;
+        string selectedBackupSourceKind = "primary";
+        string selectedBackupSha256 = string.Empty;
+        long selectedBackupLength = 0;
+
         _ = await ExecuteSafeAbandonAsync(
             confirmAbandonAsync: () => ConfirmPermanentAbandonAsync(submenu),
-            tryLoadRun: static () =>
+            tryLoadRun: () =>
             {
                 bool loaded = TryLoadSafeCurrentRun(out SerializableRun? loadedRun, out string reason);
+                loadedForBackup = loaded ? loadedRun : null;
                 return (loaded, loadedRun, reason);
             },
-            tryCreateBackup: static () =>
+            tryCreateBackup: () =>
             {
-                string sourceSavePath = ProjectSettings.GlobalizePath(
+                string primaryPath = ProjectSettings.GlobalizePath(
                     SaveManager.Instance.GetProfileScopedPath(Path.Combine("saves", "current_run_mp.save")));
+                string fallbackPath = primaryPath + ".backup";
                 string backupRoot = Path.Combine(LanConnectPaths.ResolveWritableDataDirectory(), "save-backups");
-                bool created = LanConnectSaveBackup.TryCreate(
-                    sourceSavePath,
+                if (loadedForBackup == null)
+                {
+                    return (false, string.Empty, primaryPath, "尚未成功载入可校验的多人存档。");
+                }
+
+                SerializableRun expectedRun = loadedForBackup;
+                bool created = LanConnectSaveBackup.TryCreateRecoverableBackup(
+                    [("primary", primaryPath), ("game_backup", fallbackPath)],
                     backupRoot,
                     SaveManager.Instance.CurrentProfileId,
                     DateTimeOffset.UtcNow,
+                    bytes => LanConnectMultiplayerSaveRoomBinding.ValidateRecoverableSaveBytes(bytes, expectedRun),
                     out string path,
+                    out selectedBackupSourceKind,
+                    out string selectedPath,
+                    out selectedBackupLength,
+                    out selectedBackupSha256,
                     out string error);
-                return (created, path, sourceSavePath, error);
+                return (created, path, selectedPath.Length > 0 ? selectedPath : primaryPath, error);
             },
-            verifyBackupReadable: static backupPath =>
-                LanConnectSaveBackup.TryVerifyReadable(backupPath, expectedLength: null, out _),
+            verifyBackupReadable: backupPath =>
+                loadedForBackup != null
+                && LanConnectSaveBackup.TryVerifyIntegrity(
+                    backupPath,
+                    selectedBackupLength > 0 ? selectedBackupLength : null,
+                    string.IsNullOrEmpty(selectedBackupSha256) ? null : selectedBackupSha256,
+                    bytes => LanConnectMultiplayerSaveRoomBinding.ValidateRecoverableSaveBytes(bytes, loadedForBackup),
+                    out _),
             saveManager: SaveManager.Instance,
             getPlatform: static run => run.PlatformType,
             runHistoryUtilitiesType: typeof(RunHistoryUtilities),
@@ -352,7 +381,10 @@ internal static class LanConnectMultiplayerSaveCompatibility
             showInfo: LanConnectPopupUtil.ShowInfo,
             logError: static message => Log.Error(message),
             logWarn: static message => Log.Warn(message),
-            logInfo: static message => GD.Print(message));
+            logInfo: static message => GD.Print(message),
+            validateRecoverableBackupBytes: static (run, bytes) =>
+                LanConnectMultiplayerSaveRoomBinding.ValidateRecoverableSaveBytes(bytes, run),
+            getBackupSourceKind: () => selectedBackupSourceKind);
     }
 
     internal static async Task<LanConnectAbandonRunResult> ExecuteSafeAbandonAsync<TRun>(
@@ -372,7 +404,9 @@ internal static class LanConnectMultiplayerSaveCompatibility
         Action<string> showInfo,
         Action<string> logError,
         Action<string> logWarn,
-        Action<string> logInfo)
+        Action<string> logInfo,
+        Func<TRun, byte[], (bool Valid, string Reason)>? validateRecoverableBackupBytes = null,
+        Func<string>? getBackupSourceKind = null)
         where TRun : class
     {
         if (!await confirmAbandonAsync())
@@ -413,13 +447,44 @@ internal static class LanConnectMultiplayerSaveCompatibility
                 ErrorMessage: failureReason);
         }
 
+        string saveKey = buildSaveKey(run);
         (bool backupCreated, string backupPath, string sourceSavePath, string backupError) = tryCreateBackup();
-        bool backupReadable = backupCreated && verifyBackupReadable(backupPath);
-        if (!backupCreated || !backupReadable)
+        string? backupSourceKind = getBackupSourceKind?.Invoke();
+        long? initialBackupLength = null;
+        string? initialBackupSha256 = null;
+        if (backupCreated && !string.IsNullOrWhiteSpace(backupPath) && File.Exists(backupPath))
+        {
+            try
+            {
+                byte[] initialBytes = File.ReadAllBytes(backupPath);
+                initialBackupLength = initialBytes.LongLength;
+                initialBackupSha256 = LanConnectSaveBackup.ComputeSha256Hex(initialBytes);
+            }
+            catch
+            {
+                initialBackupLength = null;
+                initialBackupSha256 = null;
+            }
+        }
+
+        bool callerVerified = backupCreated && verifyBackupReadable(backupPath);
+        string integrityError = string.Empty;
+        bool integrityVerified = backupCreated
+            && callerVerified
+            && LanConnectSaveBackup.TryVerifyIntegrity(
+                backupPath,
+                initialBackupLength,
+                initialBackupSha256,
+                validateRecoverableBackupBytes == null ? null : bytes => validateRecoverableBackupBytes(run, bytes),
+                out integrityError);
+
+        if (!backupCreated || !callerVerified || !integrityVerified)
         {
             string effectiveError = !backupCreated
                 ? backupError
-                : "备份文件已创建但无法通过可读性校验。";
+                : !string.IsNullOrWhiteSpace(integrityError)
+                    ? integrityError
+                    : "备份文件已创建但无法通过可读性与完整性校验。";
             logError($"ERROR: Refusing to delete multiplayer save because backup failed: {effectiveError}");
             logInfo($"sts2_lan_connect save_compat: abandon blocked because backup failed source={sourceSavePath}, reason={effectiveError}");
             showInfo($"删除前备份失败，因此没有删除存档。\n原因：{effectiveError}");
@@ -435,61 +500,169 @@ internal static class LanConnectMultiplayerSaveCompatibility
                 BindingRemoved: false,
                 MetricsFailureStage: null,
                 MetricsException: null,
-                ErrorMessage: effectiveError);
+                ErrorMessage: effectiveError,
+                BackupSourceKind: backupSourceKind,
+                BackupSha256: initialBackupSha256);
         }
 
-        logInfo($"sts2_lan_connect save_compat: abandon backup created path={backupPath}");
+        logInfo(
+            $"sts2_lan_connect save_compat: abandon backup created path={backupPath}, sourceKind={backupSourceKind ?? "unknown"}, bytes={initialBackupLength}, sha256={initialBackupSha256}");
 
-        int? capturedDreadStreak = null;
-        bool progressUpdated = false;
-        bool historyWritten = false;
-        bool dailyScoreSubmitted = false;
+        string? checkpointDirectory = Path.GetDirectoryName(backupPath);
+        LanConnectSaveBackup.TryLoadCheckpoint(checkpointDirectory, saveKey, out LanConnectAbandonCheckpoint? existingCheckpoint);
+
+        int? capturedDreadStreak = existingCheckpoint?.CapturedDreadStreak;
+        bool progressUpdated = existingCheckpoint?.ProgressUpdated == true;
+        bool historyWritten = existingCheckpoint?.HistoryWritten == true;
+        bool dailyStepCompleted = existingCheckpoint?.DailyStepCompleted == true;
+        bool dailyScoreSubmitted = existingCheckpoint?.DailyScoreSubmitted == true;
         string? metricsFailureStage = null;
         Exception? metricsException = null;
-        string currentStage = "api_resolve";
 
+        void PersistCheckpoint(bool saveDeleted)
+        {
+            LanConnectSaveBackup.SaveCheckpoint(
+                checkpointDirectory,
+                new LanConnectAbandonCheckpoint(
+                    saveKey,
+                    backupPath,
+                    initialBackupSha256 ?? string.Empty,
+                    initialBackupLength ?? 0,
+                    backupSourceKind ?? "primary",
+                    capturedDreadStreak,
+                    progressUpdated,
+                    historyWritten,
+                    dailyStepCompleted,
+                    dailyScoreSubmitted,
+                    saveDeleted,
+                    DateTimeOffset.UtcNow));
+        }
+
+        // Phase 1: Pre-progress resolution & dreadStreak capture (ZERO side effects).
+        // If any required API or dreadStreak read fails before progress is mutated, abort cleanly
+        // without deleting the save or removing its binding.
+        object? platform = null;
+        MethodInfo? progressMethod = null;
+        MethodInfo? historyMethod = null;
+        bool requiresDreadStreak = false;
+        string preCheckStage = "api_resolve";
         try
         {
-            object platform = getPlatform(run);
-            MethodInfo progressMethod = ResolveUpdateProgressMethod(saveManager.GetType(), run);
-            MethodInfo historyMethod = ResolveRunHistoryEntryMethod(
-                runHistoryUtilitiesType,
-                run.GetType(),
-                platform.GetType(),
-                out bool requiresDreadStreak);
-
-            if (requiresDreadStreak)
+            if (!progressUpdated || !historyWritten)
             {
-                currentStage = "dread_streak";
-                // Game 0.115 resets CurrentMultiplayerDreadWinStreak inside UpdateProgressWithRunData(run, false).
-                // Capture dreadStreak before updating progress so abandoned run history records the pre-reset streak.
-                capturedDreadStreak = ResolveDreadStreakBeforeProgressUpdate(ascensionHelperType, run, logWarn);
+                platform = getPlatform(run);
             }
 
-            currentStage = "progress_update";
-            InvokeUnwrapped(progressMethod, saveManager, [run, false]);
-            progressUpdated = true;
+            if (!progressUpdated)
+            {
+                progressMethod = ResolveUpdateProgressMethod(saveManager.GetType(), run);
+            }
 
-            currentStage = "run_history";
-            object[] historyArgs = requiresDreadStreak
-                ? [run, false, true, capturedDreadStreak!.Value, platform]
-                : [run, false, true, platform];
-            InvokeUnwrapped(historyMethod, instance: null, historyArgs);
-            historyWritten = true;
+            if (!historyWritten)
+            {
+                historyMethod = ResolveRunHistoryEntryMethod(
+                    runHistoryUtilitiesType,
+                    run.GetType(),
+                    platform!.GetType(),
+                    out requiresDreadStreak);
 
-            currentStage = "daily_score";
-            dailyScoreSubmitted = uploadDailyScore(run);
+                if (requiresDreadStreak && !capturedDreadStreak.HasValue)
+                {
+                    preCheckStage = "dread_streak";
+                    // Game 0.115 resets CurrentMultiplayerDreadWinStreak inside UpdateProgressWithRunData(run, false).
+                    // Capture the exact pre-reset streak before updating progress; never substitute 0 for an unknown value.
+                    capturedDreadStreak = ResolveDreadStreakBeforeProgressUpdate(ascensionHelperType, run);
+                }
+            }
         }
         catch (Exception ex)
         {
-            metricsFailureStage = currentStage;
-            metricsException = ex;
-            logError($"ERROR: Failed to upload run history/metrics (stage={currentStage}): {ex}");
+            logError($"ERROR: Aborting safe abandon before progress update (stage={preCheckStage}): {ex}");
+            showInfo($"当前游戏版本接口或连胜状态未能确认（阶段：{preCheckStage}），因此未更新进度也未删除存档。备份已保存在：\n{backupPath}");
+            return new LanConnectAbandonRunResult(
+                LanConnectAbandonRunStatus.AbortedBeforeProgress,
+                backupPath,
+                BackupVerifiedReadable: true,
+                CapturedDreadStreak: capturedDreadStreak,
+                ProgressUpdated: progressUpdated,
+                HistoryWritten: historyWritten,
+                DailyScoreSubmitted: dailyScoreSubmitted,
+                SaveDeleted: false,
+                BindingRemoved: false,
+                MetricsFailureStage: preCheckStage,
+                MetricsException: ex,
+                ErrorMessage: ex.Message,
+                BackupSourceKind: backupSourceKind,
+                BackupSha256: initialBackupSha256);
         }
 
+        // Phase 2: Progress update (if not already completed by an earlier retry checkpoint).
+        if (!progressUpdated)
+        {
+            try
+            {
+                InvokeUnwrapped(progressMethod!, saveManager, [run, false]);
+                progressUpdated = true;
+                PersistCheckpoint(saveDeleted: false);
+            }
+            catch (Exception ex)
+            {
+                logError($"ERROR: Failed to update progress during safe abandon (stage=progress_update): {ex}");
+                showInfo($"进度更新失败，因此未删除存档或解除绑定。备份已保存在：\n{backupPath}");
+                return new LanConnectAbandonRunResult(
+                    LanConnectAbandonRunStatus.ProgressFailed,
+                    backupPath,
+                    BackupVerifiedReadable: true,
+                    CapturedDreadStreak: capturedDreadStreak,
+                    ProgressUpdated: false,
+                    HistoryWritten: historyWritten,
+                    DailyScoreSubmitted: dailyScoreSubmitted,
+                    SaveDeleted: false,
+                    BindingRemoved: false,
+                    MetricsFailureStage: "progress_update",
+                    MetricsException: ex,
+                    ErrorMessage: ex.Message,
+                    BackupSourceKind: backupSourceKind,
+                    BackupSha256: initialBackupSha256);
+            }
+        }
+
+        // Phase 3: Run history & daily score (skipped if already recorded in checkpoint).
+        // Progress has already been recorded once; if history/daily throws, log explicit stage and
+        // continue to delete with verified backup preserved so retries do not double-count progress.
+        string postProgressStage = "run_history";
+        try
+        {
+            if (!historyWritten)
+            {
+                object[] historyArgs = requiresDreadStreak
+                    ? [run, false, true, capturedDreadStreak!.Value, platform!]
+                    : [run, false, true, platform!];
+                InvokeUnwrapped(historyMethod!, instance: null, historyArgs);
+                historyWritten = true;
+                PersistCheckpoint(saveDeleted: false);
+            }
+
+            if (!dailyStepCompleted)
+            {
+                postProgressStage = "daily_score";
+                dailyScoreSubmitted = uploadDailyScore(run);
+                dailyStepCompleted = true;
+                PersistCheckpoint(saveDeleted: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            metricsFailureStage = postProgressStage;
+            metricsException = ex;
+            logError($"ERROR: Failed to upload run history/metrics (stage={postProgressStage}): {ex}");
+        }
+
+        // Phase 4: Delete current multiplayer run save (checkpoint preserved if delete fails).
         try
         {
             deleteCurrentRun();
+            PersistCheckpoint(saveDeleted: true);
         }
         catch (Exception ex)
         {
@@ -507,11 +680,51 @@ internal static class LanConnectMultiplayerSaveCompatibility
                 BindingRemoved: false,
                 MetricsFailureStage: metricsFailureStage,
                 MetricsException: metricsException,
-                ErrorMessage: ex.Message);
+                ErrorMessage: ex.Message,
+                BackupSourceKind: backupSourceKind,
+                BackupSha256: initialBackupSha256);
         }
 
-        string saveKey = buildSaveKey(run);
-        bool removedBinding = removeSaveRoomBinding(saveKey);
+        // Phase 5: Remove save-room binding safely (never let config write error escape after delete).
+        bool removedBinding = false;
+        Exception? unbindException = null;
+        try
+        {
+            removedBinding = removeSaveRoomBinding(saveKey);
+        }
+        catch (Exception ex)
+        {
+            unbindException = ex;
+            logError($"ERROR: Failed to remove save-room binding after save deletion (saveKey={saveKey}): {ex}");
+        }
+
+        if (unbindException != null)
+        {
+            logWarn(
+                $"sts2_lan_connect save_compat: abandon deleted save but binding cleanup failed saveKey={saveKey}, backupPath={backupPath}, error={unbindException.Message}");
+            refreshUi();
+            showInfo(
+                $"多人存档已删除，但本地房间绑定清理失败（{unbindException.Message}）。\n" +
+                $"可稍后重新打开界面或手动清理配置，无需重复放弃进度。删除前备份保存在：\n{backupPath}");
+            return new LanConnectAbandonRunResult(
+                LanConnectAbandonRunStatus.CompletedWithUnbindError,
+                backupPath,
+                BackupVerifiedReadable: true,
+                CapturedDreadStreak: capturedDreadStreak,
+                ProgressUpdated: progressUpdated,
+                HistoryWritten: historyWritten,
+                DailyScoreSubmitted: dailyScoreSubmitted,
+                SaveDeleted: true,
+                BindingRemoved: false,
+                MetricsFailureStage: metricsFailureStage ?? "unbind",
+                MetricsException: metricsException ?? unbindException,
+                ErrorMessage: unbindException.Message,
+                BackupSourceKind: backupSourceKind,
+                BackupSha256: initialBackupSha256);
+        }
+
+        LanConnectSaveBackup.ClearCheckpoint(checkpointDirectory, saveKey);
+
         if (metricsException == null)
         {
             logInfo(
@@ -530,7 +743,9 @@ internal static class LanConnectMultiplayerSaveCompatibility
                 BindingRemoved: removedBinding,
                 MetricsFailureStage: null,
                 MetricsException: null,
-                ErrorMessage: null);
+                ErrorMessage: null,
+                BackupSourceKind: backupSourceKind,
+                BackupSha256: initialBackupSha256);
         }
 
         logWarn(
@@ -549,7 +764,36 @@ internal static class LanConnectMultiplayerSaveCompatibility
             BindingRemoved: removedBinding,
             MetricsFailureStage: metricsFailureStage,
             MetricsException: metricsException,
-            ErrorMessage: metricsException.Message);
+            ErrorMessage: metricsException.Message,
+            BackupSourceKind: backupSourceKind,
+            BackupSha256: initialBackupSha256);
+    }
+
+    internal static bool TryCompletePendingAbandonUnbind(
+        string backupDirectory,
+        string saveKey,
+        Func<string, bool> removeSaveRoomBinding,
+        out string error)
+    {
+        error = string.Empty;
+        if (!LanConnectSaveBackup.TryLoadCheckpoint(backupDirectory, saveKey, out LanConnectAbandonCheckpoint? checkpoint)
+            || checkpoint == null
+            || !checkpoint.SaveDeleted)
+        {
+            return false;
+        }
+
+        try
+        {
+            _ = removeSaveRoomBinding(saveKey);
+            LanConnectSaveBackup.ClearCheckpoint(backupDirectory, saveKey);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
     }
 
     internal static void UpdateProgressWithAbandonedRun(object saveManager, object run)
@@ -623,8 +867,7 @@ internal static class LanConnectMultiplayerSaveCompatibility
 
     internal static int ResolveDreadStreakBeforeProgressUpdate(
         Type ascensionHelperType,
-        object run,
-        Action<string>? logWarn = null)
+        object run)
     {
         const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
         MethodInfo? getDreadStreak = ascensionHelperType.GetMethods(flags)
@@ -636,15 +879,19 @@ internal static class LanConnectMultiplayerSaveCompatibility
                     && p[0].ParameterType.IsInstanceOfType(run)
                     && candidate.ReturnType == typeof(int);
             });
-        if (getDreadStreak != null)
+        if (getDreadStreak == null)
         {
-            object? value = InvokeUnwrapped(getDreadStreak, instance: null, [run]);
-            return value is int streak ? streak : 0;
+            throw new MissingMethodException(ascensionHelperType.FullName, "GetDreadStreak");
         }
 
-        logWarn?.Invoke(
-            $"sts2_lan_connect save_compat: {ascensionHelperType.FullName}.GetDreadStreak({run.GetType().Name}) not found; defaulting dreadStreak=0 for 5-arg CreateRunHistoryEntry.");
-        return 0;
+        object? value = InvokeUnwrapped(getDreadStreak, instance: null, [run]);
+        if (value is not int streak)
+        {
+            throw new InvalidOperationException(
+                $"{ascensionHelperType.FullName}.GetDreadStreak({run.GetType().Name}) did not return an int.");
+        }
+
+        return streak;
     }
 
     private static object? InvokeUnwrapped(MethodInfo method, object? instance, object?[]? args)

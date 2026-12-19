@@ -432,6 +432,117 @@ internal static class LanConnectMultiplayerSaveRoomBinding
         return BuildPlayerSignature(run);
     }
 
+    internal static (bool Valid, string Reason) ValidateRecoverableSaveBytes(
+        byte[] rawBytes,
+        SerializableRun expectedRun)
+    {
+        if (LanConnectSaveBackup.IsEmptyOrWhitespace(rawBytes))
+        {
+            return (false, "文件内容为空或仅包含空白字符");
+        }
+
+        string json;
+        try
+        {
+            UTF8Encoding strictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            json = strictUtf8.GetString(rawBytes);
+            if (json.Length > 0 && json[0] == '\uFEFF')
+            {
+                json = json[1..];
+            }
+        }
+        catch (Exception ex)
+        {
+            return (false, $"UTF-8 解码失败：{ex.Message}");
+        }
+
+        if (!TryDeserializeSerializableRunJson(json, out SerializableRun? parsed, out string parseError) || parsed == null)
+        {
+            return (false, parseError);
+        }
+
+        string expectedKey = BuildSaveKey(expectedRun);
+        string actualKey = BuildSaveKey(parsed);
+        if (!string.Equals(actualKey, expectedKey, StringComparison.Ordinal))
+        {
+            return (false, $"备份存档标识不匹配（expected={expectedKey}, actual={actualKey}）");
+        }
+
+        if (parsed.Players.Count != expectedRun.Players.Count)
+        {
+            return (false, $"玩家人数不匹配（expected={expectedRun.Players.Count}, actual={parsed.Players.Count}）");
+        }
+
+        string? expectedSeed = expectedRun.SerializableRng?.Seed;
+        string? actualSeed = parsed.SerializableRng?.Seed;
+        if (!string.Equals(actualSeed, expectedSeed, StringComparison.Ordinal))
+        {
+            return (false, $"种子不匹配（expected={expectedSeed ?? "<null>"}, actual={actualSeed ?? "<null>"}）");
+        }
+
+        if (parsed.CurrentActIndex != expectedRun.CurrentActIndex
+            || parsed.FloorReached != expectedRun.FloorReached
+            || parsed.SaveTime != expectedRun.SaveTime)
+        {
+            return (false, "备份存档进度（章节/层数/保存时间）与当前载入局不一致");
+        }
+
+        return (true, string.Empty);
+    }
+
+    private static bool TryDeserializeSerializableRunJson(
+        string json,
+        out SerializableRun? run,
+        out string error)
+    {
+        run = null;
+        error = string.Empty;
+        try
+        {
+            Type? utilityType = typeof(SerializableRun).Assembly.GetType(
+                "MegaCrit.Sts2.Core.Saves.JsonSerializationUtility",
+                throwOnError: false);
+            MethodInfo? fromJsonDef = utilityType?.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                .SingleOrDefault(static m =>
+                    m.Name == "FromJson"
+                    && m.IsGenericMethodDefinition
+                    && m.GetParameters().Length == 1
+                    && m.GetParameters()[0].ParameterType == typeof(string));
+            if (fromJsonDef == null)
+            {
+                error = "无法解析游戏 JsonSerializationUtility.FromJson<SerializableRun> 方法";
+                return false;
+            }
+
+            MethodInfo fromJson = fromJsonDef.MakeGenericMethod(typeof(SerializableRun));
+            object? resultObj = fromJson.Invoke(null, [json]);
+            if (resultObj is not ReadSaveResult<SerializableRun> result)
+            {
+                error = "JsonSerializationUtility.FromJson 返回了非预期类型";
+                return false;
+            }
+
+            if (!result.Success || result.SaveData == null)
+            {
+                error = $"存档反序列化失败（status={result.Status}）";
+                return false;
+            }
+
+            run = result.SaveData;
+            return true;
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException != null)
+        {
+            error = $"存档反序列化异常：{ex.InnerException.Message}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"存档反序列化异常：{ex.Message}";
+            return false;
+        }
+    }
+
     private static string BuildPlayerSignature(SerializableRun run)
     {
         return string.Join(",",
