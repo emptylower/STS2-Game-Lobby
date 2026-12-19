@@ -529,7 +529,9 @@ internal sealed partial class LanConnectLobbyRuntime :
             ?? _activeClientSession?.NetService;
         if (sweepService != null)
         {
-            LanConnectTailMessageRuntime.Shared.SweepBarrierTimeouts(sweepService, DateTimeOffset.UtcNow);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            LanConnectTailMessageRuntime.Shared.SweepBarrierTimeouts(sweepService, now);
+            _activeSession?.SweepExpiredPendingNativeFlows(now);
         }
 
         if (_activeSession == null)
@@ -2486,24 +2488,32 @@ internal sealed partial class LanConnectLobbyRuntime :
                                     $"Control envelope peerNativeBusTypeId {peerNativeBusTypeId} is outside 0..255.");
                             }
 
-                            LanConnectTailMessageRuntime.Shared.PrepareHostNativeFlow(
-                                session.NetService,
-                                nativePeerId,
-                                flowNonce,
-                                peerNativeBusTypeId);
                             LanConnectNativeFlowBindingDecision bindingDecision =
                                 session.ObserveNativeControlBinding(nativePeerId, flowNonce, peerNativeBusTypeId);
-                            if (bindingDecision.ShouldActivateNow)
+                            if (bindingDecision.IsReplacementFlow && bindingDecision.ConnectedGeneration is > 0)
                             {
-                                LanConnectTailMessageRuntime.Shared.ActivateHostNativeFlow(
+                                LanConnectTailMessageRuntime.Shared.QueueReplacementHostNativeFlow(
                                     session.NetService,
-                                    nativePeerId);
-                            }
-                            else if (bindingDecision.IsReplacementFlow && bindingDecision.ConnectedGeneration.HasValue)
-                            {
+                                    nativePeerId,
+                                    flowNonce,
+                                    peerNativeBusTypeId);
                                 Log.Info(
                                     $"sts2_lan_connect tail: queued replacement native flow for peer {nativePeerId} " +
                                     $"(preparedGen={bindingDecision.PreparedGeneration}, activeConnectedGen={bindingDecision.ConnectedGeneration}).");
+                            }
+                            else
+                            {
+                                LanConnectTailMessageRuntime.Shared.PrepareHostNativeFlow(
+                                    session.NetService,
+                                    nativePeerId,
+                                    flowNonce,
+                                    peerNativeBusTypeId);
+                                if (bindingDecision.ShouldActivateNow)
+                                {
+                                    LanConnectTailMessageRuntime.Shared.ActivateHostNativeFlow(
+                                        session.NetService,
+                                        nativePeerId);
+                                }
                             }
                         }
                         catch (Exception exception) when (exception is InvalidDataException or LanConnectProtocolException)
@@ -3830,7 +3840,9 @@ internal sealed partial class LanConnectLobbyRuntime :
                 _connectedPeerIds.Remove(_);
             }
             LanConnectNativePeerDisconnectDecision disconnectDecision = ObserveNativePeerDisconnected(_);
-            _kickTargets.ObserveDisconnected(_.ToString());
+            bool preserveReplacement = ProtocolSelection.Profile == LanConnectProtocolProfile.TailV1
+                && !disconnectDecision.ShouldClearNativePeer;
+            _kickTargets.ObserveDisconnected(_.ToString(), preservePendingBinding: preserveReplacement);
             if (ProtocolSelection.Profile == LanConnectProtocolProfile.TailV1)
             {
                 LanConnectTailMessageRuntime.Shared.ObserveHostLobbyDeparture(NetService, _);
@@ -3840,16 +3852,38 @@ internal sealed partial class LanConnectLobbyRuntime :
                 }
                 else
                 {
+                    bool promoted = LanConnectTailMessageRuntime.Shared.PromoteReplacementHostNativeFlow(
+                        NetService,
+                        _,
+                        disconnectDecision.PreservedFlowNonce,
+                        disconnectDecision.PreservedBusTypeId);
                     Log.Info(
                         $"sts2_lan_connect tail: preserved replacement native flow for peer {_} on stale disconnect " +
                         $"(disconnectedGen={disconnectDecision.DisconnectedGeneration?.ToString() ?? "none"}, " +
-                        $"preparedGen={disconnectDecision.PreservedPreparedGeneration?.ToString() ?? "none"}).");
+                        $"preparedGen={disconnectDecision.PreservedPreparedGeneration?.ToString() ?? "none"}, promoted={promoted}).");
                 }
             }
             if (LanConnectLobbyRuntime.Instance != null)
             {
                 LanConnectLobbyRuntime.Instance._timeUntilHeartbeat = 0d;
                 LanConnectLobbyRuntime.Instance.BroadcastHostedPlayerNameSnapshot(this);
+            }
+        }
+
+        public void SweepExpiredPendingNativeFlows(DateTimeOffset now)
+        {
+            if (ProtocolSelection.Profile != LanConnectProtocolProfile.TailV1)
+            {
+                return;
+            }
+
+            IReadOnlyList<ulong> expiredPeers = _nativePeerFlowLifecycle.SweepExpiredPending(now);
+            foreach (ulong peerNetId in expiredPeers)
+            {
+                _kickTargets.ObserveDisconnected(peerNetId.ToString(), preservePendingBinding: false);
+                LanConnectTailMessageRuntime.Shared.ClearNativePeer(NetService, peerNetId);
+                Log.Info(
+                    $"sts2_lan_connect tail: swept expired pending replacement native flow for peer {peerNetId}.");
             }
         }
 

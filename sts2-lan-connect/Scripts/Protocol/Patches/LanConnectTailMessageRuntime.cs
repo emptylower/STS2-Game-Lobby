@@ -187,6 +187,42 @@ internal sealed class LanConnectTailMessageRuntime : ILanConnectTailMessageRunti
             $"sts2_lan_connect tail: native flow bound for peer {peerNetId} (host side, peerNativeBusTypeId={peerNativeBusTypeId}).");
     }
 
+    /// <summary>
+    /// 宿主侧暂存某 peer 的替代 native flow：当旧 ENet 连接仍在线时，不覆盖活跃流，
+    /// 确保旧连接的中途广播仍使用旧流，不提前消耗待接替流的序号 1。
+    /// </summary>
+    internal void QueueReplacementHostNativeFlow(
+        NetHostGameService service,
+        ulong peerNetId,
+        ReadOnlySpan<byte> protocolFlowNonce,
+        int peerNativeBusTypeId)
+    {
+        Binding binding = RequireBinding(GetMessageBus(service));
+        binding.QueueReplacementNativeFlow(peerNetId, protocolFlowNonce, peerNativeBusTypeId, DateTimeOffset.UtcNow);
+        Log.Info(
+            $"sts2_lan_connect tail: replacement native flow staged for peer {peerNetId} (host side, peerNativeBusTypeId={peerNativeBusTypeId}).");
+    }
+
+    /// <summary>
+    /// 旧连接断开时清理旧活跃流，并将待接替流以全新序列号 1 提升为当前流。
+    /// </summary>
+    internal bool PromoteReplacementHostNativeFlow(
+        NetHostGameService service,
+        ulong peerNetId,
+        ReadOnlySpan<byte> fallbackFlowNonce = default,
+        int? fallbackPeerNativeBusTypeId = null)
+    {
+        Binding binding = RequireBinding(GetMessageBus(service));
+        bool promoted = binding.PromoteReplacementOrClearNativePeer(
+            service.NetId,
+            peerNetId,
+            fallbackFlowNonce,
+            fallbackPeerNativeBusTypeId);
+        Log.Info(
+            $"sts2_lan_connect tail: promoted replacement native flow for peer {peerNetId} (promoted={promoted}).");
+        return promoted;
+    }
+
     /// <summary>激活宿主侧 native flow：flush 该 peer 的延迟扩展帧（InitialGameInfo/ConnectionFailed）。</summary>
     internal void ActivateHostNativeFlow(NetHostGameService service, ulong peerNetId)
     {
@@ -1956,6 +1992,7 @@ internal sealed class LanConnectTailMessageRuntime : ILanConnectTailMessageRunti
         internal NetMessageBus MessageBus { get; }
         internal PacketWriter Writer { get; }
         private readonly Dictionary<NativeFlowKey, NativeFlow> _nativeFlows = [];
+        private Dictionary<ulong, PendingReplacementFlow>? _pendingReplacementFlows;
         private readonly Dictionary<ulong, PendingOutgoingNative> _pendingOutgoingNatives = [];
         private readonly Dictionary<BarrierKey, HeldMessage> _barrierHolds = [];
         private readonly ConditionalWeakTable<INetMessage, LanConnectTransportReceiveContext> _transportContexts = new();
@@ -2144,8 +2181,70 @@ internal sealed class LanConnectTailMessageRuntime : ILanConnectTailMessageRunti
 
             lock (Sync)
             {
+                _pendingReplacementFlows?.Remove(remotePeerId);
                 BindNativeFlowLocked(localPeerId, remotePeerId, protocolFlowNonce, peerNativeBusTypeId);
                 BindNativeFlowLocked(remotePeerId, localPeerId, protocolFlowNonce, peerNativeBusTypeId);
+            }
+        }
+
+        internal void QueueReplacementNativeFlow(
+            ulong remotePeerId,
+            ReadOnlySpan<byte> protocolFlowNonce,
+            int peerNativeBusTypeId,
+            DateTimeOffset queuedAtUtc)
+        {
+            if (protocolFlowNonce.Length != LanConnectSidecarFrameCodec.FlowNonceBytes)
+            {
+                throw Protocol(
+                    "lan_protocol_version_mismatch",
+                    "Native flow binding requires a 16-byte protocol flow nonce.");
+            }
+
+            if (peerNativeBusTypeId is < 0 or > 255)
+            {
+                throw Protocol(
+                    "lan_type_id_mismatch",
+                    $"Native flow binding requires the peer native bus type id in 0..255, got {peerNativeBusTypeId}.");
+            }
+
+            lock (Sync)
+            {
+                (_pendingReplacementFlows ??= [])[remotePeerId] = new PendingReplacementFlow(
+                    protocolFlowNonce.ToArray(),
+                    peerNativeBusTypeId,
+                    queuedAtUtc);
+            }
+        }
+
+        internal bool PromoteReplacementOrClearNativePeer(
+            ulong localPeerId,
+            ulong remotePeerId,
+            ReadOnlySpan<byte> fallbackFlowNonce = default,
+            int? fallbackPeerNativeBusTypeId = null)
+        {
+            lock (Sync)
+            {
+                PendingReplacementFlow? replacement = null;
+                _pendingReplacementFlows?.Remove(remotePeerId, out replacement);
+
+                ClearActiveNativePeerLocked(remotePeerId);
+
+                if (replacement != null)
+                {
+                    BindNativeFlowLocked(localPeerId, remotePeerId, replacement.FlowNonce, replacement.PeerNativeBusTypeId);
+                    BindNativeFlowLocked(remotePeerId, localPeerId, replacement.FlowNonce, replacement.PeerNativeBusTypeId);
+                    return true;
+                }
+
+                if (fallbackFlowNonce.Length == LanConnectSidecarFrameCodec.FlowNonceBytes
+                    && fallbackPeerNativeBusTypeId is >= 0 and <= 255)
+                {
+                    BindNativeFlowLocked(localPeerId, remotePeerId, fallbackFlowNonce, fallbackPeerNativeBusTypeId.Value);
+                    BindNativeFlowLocked(remotePeerId, localPeerId, fallbackFlowNonce, fallbackPeerNativeBusTypeId.Value);
+                    return true;
+                }
+
+                return false;
             }
         }
 
@@ -2353,23 +2452,29 @@ internal sealed class LanConnectTailMessageRuntime : ILanConnectTailMessageRunti
         {
             lock (Sync)
             {
-                foreach (NativeFlowKey key in _nativeFlows.Keys
-                             .Where(key => key.SenderPeerId == peerNetId || key.RecipientPeerId == peerNetId)
-                             .ToArray())
+                _pendingReplacementFlows?.Remove(peerNetId);
+                ClearActiveNativePeerLocked(peerNetId);
+            }
+        }
+
+        private void ClearActiveNativePeerLocked(ulong peerNetId)
+        {
+            foreach (NativeFlowKey key in _nativeFlows.Keys
+                         .Where(key => key.SenderPeerId == peerNetId || key.RecipientPeerId == peerNetId)
+                         .ToArray())
+            {
+                _nativeFlows.Remove(key);
+            }
+            _pendingOutgoingNatives.Remove(peerNetId);
+            foreach (BarrierKey key in _barrierHolds.Keys
+                         .Where(key => key.SenderPeerId == peerNetId)
+                         .ToArray())
+            {
+                HeldMessage? held = _barrierHolds.GetValueOrDefault(key);
+                _barrierHolds.Remove(key);
+                if (held != null)
                 {
-                    _nativeFlows.Remove(key);
-                }
-                _pendingOutgoingNatives.Remove(peerNetId);
-                foreach (BarrierKey key in _barrierHolds.Keys
-                             .Where(key => key.SenderPeerId == peerNetId)
-                             .ToArray())
-                {
-                    HeldMessage? held = _barrierHolds.GetValueOrDefault(key);
-                    _barrierHolds.Remove(key);
-                    if (held != null)
-                    {
-                        _transportContexts.Remove(held.Message);
-                    }
+                    _transportContexts.Remove(held.Message);
                 }
             }
         }
@@ -2379,6 +2484,7 @@ internal sealed class LanConnectTailMessageRuntime : ILanConnectTailMessageRunti
             lock (Sync)
             {
                 _nativeFlows.Clear();
+                _pendingReplacementFlows?.Clear();
                 _pendingOutgoingNatives.Clear();
                 _barrierHolds.Clear();
             }
@@ -2433,6 +2539,11 @@ internal sealed class LanConnectTailMessageRuntime : ILanConnectTailMessageRunti
         LanConnectSidecarMessageKind MessageKind,
         ulong SenderPeerId,
         byte[] Container);
+
+    private sealed record PendingReplacementFlow(
+        byte[] FlowNonce,
+        int PeerNativeBusTypeId,
+        DateTimeOffset QueuedAtUtc);
 
     internal sealed class HeldMessage
     {

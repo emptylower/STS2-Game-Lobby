@@ -12,16 +12,21 @@ internal readonly record struct LanConnectNativeFlowBindingDecision(
 internal readonly record struct LanConnectNativePeerDisconnectDecision(
     bool ShouldClearNativePeer,
     long? DisconnectedGeneration,
-    long? PreservedPreparedGeneration);
+    long? PreservedPreparedGeneration,
+    byte[]? PreservedFlowNonce = null,
+    int? PreservedBusTypeId = null);
 
 /// <summary>
 /// Tracks host-side control-channel flow binding generations vs ENet peer connectivity per peerNetId
-/// so a late/stale ENet disconnect from a prior connection cannot clear a newer replacement flow
-/// bound over WebSocket before the replacement ENet connection completes, while genuine disconnects
-/// always clear the active flow.
+/// so a replacement control binding arriving while the prior ENet connection is still online is
+/// queued without overwriting the active stream, a late/stale ENet disconnect promotes the replacement
+/// stream fresh at sequence 1 instead of wiping it, genuine disconnects clear all state, and
+/// abandoned offline replacement flows expire after a bounded TTL.
 /// </summary>
 internal sealed class LanConnectNativePeerFlowLifecycle
 {
+    internal static readonly TimeSpan DefaultPendingReplacementTimeout = TimeSpan.FromSeconds(30);
+
     private readonly object _sync = new();
     private readonly Dictionary<ulong, PeerFlowState> _peers = [];
     private long _nextGeneration;
@@ -29,8 +34,10 @@ internal sealed class LanConnectNativePeerFlowLifecycle
     internal LanConnectNativeFlowBindingDecision ObserveControlBinding(
         ulong peerNetId,
         ReadOnlySpan<byte> flowNonce,
-        int peerNativeBusTypeId)
+        int peerNativeBusTypeId,
+        DateTimeOffset? now = null)
     {
+        DateTimeOffset timestamp = now ?? DateTimeOffset.UtcNow;
         lock (_sync)
         {
             if (!_peers.TryGetValue(peerNetId, out PeerFlowState? state))
@@ -51,6 +58,7 @@ internal sealed class LanConnectNativePeerFlowLifecycle
                 state.PreparedGeneration = ++_nextGeneration;
                 state.PreparedFlowNonce = flowNonce.ToArray();
                 state.PreparedBusTypeId = peerNativeBusTypeId;
+                state.PreparedAtUtc = timestamp;
             }
 
             long preparedGen = state.PreparedGeneration!.Value;
@@ -120,7 +128,9 @@ internal sealed class LanConnectNativePeerFlowLifecycle
                 return new LanConnectNativePeerDisconnectDecision(
                     ShouldClearNativePeer: false,
                     DisconnectedGeneration: disconnectedGen,
-                    PreservedPreparedGeneration: preparedGen);
+                    PreservedPreparedGeneration: preparedGen,
+                    PreservedFlowNonce: state.PreparedFlowNonce?.ToArray(),
+                    PreservedBusTypeId: state.PreparedBusTypeId);
             }
 
             _peers.Remove(peerNetId);
@@ -131,6 +141,41 @@ internal sealed class LanConnectNativePeerFlowLifecycle
         }
     }
 
+    internal IReadOnlyList<ulong> SweepExpiredPending(DateTimeOffset now, TimeSpan? timeout = null)
+    {
+        TimeSpan effectiveTimeout = timeout ?? DefaultPendingReplacementTimeout;
+        lock (_sync)
+        {
+            if (_peers.Count == 0)
+            {
+                return Array.Empty<ulong>();
+            }
+
+            List<ulong>? expired = null;
+            foreach ((ulong peerNetId, PeerFlowState state) in _peers)
+            {
+                if (!state.IsConnected
+                    && state.PreparedGeneration.HasValue
+                    && now - state.PreparedAtUtc >= effectiveTimeout)
+                {
+                    (expired ??= []).Add(peerNetId);
+                }
+            }
+
+            if (expired == null)
+            {
+                return Array.Empty<ulong>();
+            }
+
+            foreach (ulong peerNetId in expired)
+            {
+                _peers.Remove(peerNetId);
+            }
+
+            return expired;
+        }
+    }
+
     private sealed class PeerFlowState
     {
         public bool IsConnected { get; set; }
@@ -138,5 +183,6 @@ internal sealed class LanConnectNativePeerFlowLifecycle
         public long? PreparedGeneration { get; set; }
         public byte[]? PreparedFlowNonce { get; set; }
         public int PreparedBusTypeId { get; set; }
+        public DateTimeOffset PreparedAtUtc { get; set; }
     }
 }

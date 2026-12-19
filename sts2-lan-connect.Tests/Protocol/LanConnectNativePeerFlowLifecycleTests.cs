@@ -114,4 +114,43 @@ public sealed class LanConnectNativePeerFlowLifecycleTests
         LanConnectNativePeerDisconnectDecision trueDisconnect = lifecycle.ObservePeerDisconnected(101UL);
         Assert.True(trueDisconnect.ShouldClearNativePeer);
     }
+
+    [Fact]
+    public void Scenario_48B_abandoned_pending_replacement_expires_via_TTL_sweep_and_kick_directory_preserves_then_clears()
+    {
+        LanConnectNativePeerFlowLifecycle lifecycle = new();
+        LanConnectLobbyKickTargetDirectory kicks = new();
+        DateTimeOffset t0 = new(2026, 12, 19, 12, 0, 0, TimeSpan.Zero);
+
+        // Connection A binds and connects.
+        Assert.True(kicks.RememberBinding("101", "A"));
+        _ = lifecycle.ObserveControlBinding(101UL, FlowNonce1, 200, t0);
+        Assert.True(kicks.ObserveConnected("101"));
+        Assert.True(lifecycle.ObservePeerConnected(101UL, out _));
+
+        // Replacement B arrives while A is online.
+        Assert.True(kicks.RememberBinding("101", "B"));
+        LanConnectNativeFlowBindingDecision replacement = lifecycle.ObserveControlBinding(101UL, FlowNonce2, 200, t0.AddSeconds(1));
+        Assert.True(replacement.IsReplacementFlow);
+        Assert.Equal(1, replacement.ConnectedGeneration);
+        Assert.False(replacement.ShouldActivateNow);
+
+        // A disconnects: B's pending flow and kick binding are preserved.
+        LanConnectNativePeerDisconnectDecision staleDisconnect = lifecycle.ObservePeerDisconnected(101UL);
+        Assert.False(staleDisconnect.ShouldClearNativePeer);
+        Assert.True(staleDisconnect.PreservedFlowNonce!.AsSpan().SequenceEqual(FlowNonce2));
+        Assert.Equal(200, staleDisconnect.PreservedBusTypeId);
+        kicks.ObserveDisconnected("101", preservePendingBinding: true);
+        Assert.Equal("B", kicks.Capture("101", "player").BindingId);
+        Assert.False(kicks.IsCurrent(kicks.Capture("101", "player")));
+
+        // Before TTL expires, nothing is swept.
+        Assert.Empty(lifecycle.SweepExpiredPending(t0.AddSeconds(20)));
+
+        // After 30s TTL, abandoned pending replacement B is swept cleanly.
+        IReadOnlyList<ulong> expired = lifecycle.SweepExpiredPending(t0.AddSeconds(32));
+        Assert.Equal([101UL], expired);
+        kicks.ObserveDisconnected("101", preservePendingBinding: false);
+        Assert.Equal(0, kicks.Count);
+    }
 }

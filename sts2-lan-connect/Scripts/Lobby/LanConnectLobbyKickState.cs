@@ -118,11 +118,18 @@ internal sealed class LanConnectLobbyKickTargetDirectory
         }
     }
 
-    internal void ObserveDisconnected(string playerNetId)
+    internal void ObserveDisconnected(string playerNetId, bool preservePendingBinding = false)
     {
+        string normalizedNetId = playerNetId.Trim();
         lock (_sync)
         {
-            _entries.Remove(playerNetId.Trim());
+            if (preservePendingBinding && _entries.TryGetValue(normalizedNetId, out Entry? entry))
+            {
+                entry.Connected = false;
+                return;
+            }
+
+            _entries.Remove(normalizedNetId);
         }
     }
 
