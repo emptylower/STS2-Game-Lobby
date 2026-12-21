@@ -285,6 +285,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private Label? _scaleLabel;
     private readonly Dictionary<int, Button> _scaleButtons = new();
     private bool _androidLayout;
+    private bool _threeColumns;
+    private ScrollContainer? _detailsScroll;
     private int _scaleChoice;
     private float _sidebarFraction = 0.25f;
     private static readonly int[] ScaleChoices = [0, 100, 125, 150, 175, 200];
@@ -293,7 +295,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     internal LanConnectLobbyOverlayTestState TestState => new(
         RectForTests(_roomStagePanel),
-        RectForTests(_layoutMode == LobbyLayoutMode.Compact ? _compactSidebarScroll : _sidebarContainer),
+        RectForTests(_compactSidebarScroll ?? (Control?)_sidebarContainer),
         RectForTests(_roomDetailPanel),
         RectForTests(_serverChatFrame),
         RectForTests(_compactSidebarScroll),
@@ -1107,7 +1109,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private void BuildUi()
     {
-        LanConnectLobbyFonts.Apply(this, _submenu?.GetThemeFont("font", "Label"));
+        _androidLayout = OperatingSystem.IsAndroid() || OS.GetName() == "Android";
+        LanConnectLobbyFonts.Apply(this, _submenu?.GetThemeFont("font", "Label"), _androidLayout);
         Name = LanConnectConstants.LobbyOverlayName;
         Visible = false;
         ProcessMode = ProcessModeEnum.Always;
@@ -1120,7 +1123,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         backdrop.SetAnchorsPreset(LayoutPreset.FullRect);
         AddChild(backdrop);
 
-        _androidLayout = OperatingSystem.IsAndroid() || OS.GetName() == "Android";
         int savedScale = _testMode ? 0 : LanConnectConfig.LobbyScalePercent;
         _scaleChoice = ScaleChoices.Contains(savedScale) ? savedScale : 0;
         _scaleRoot = new Control { Name = "LobbyScaleRoot", MouseFilter = MouseFilterEnum.Ignore };
@@ -1866,6 +1868,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _statusLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         _statusLabel.Visible = false;
         body.AddChild(_statusLabel);
+        card.Name = "RoomDetailsCard";
         section.AddChild(card);
         section.AddChild(BuildActionCard());
         return section;
@@ -1889,13 +1892,64 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
 
         Control? focusToRestore = CaptureMainContentFocusTarget();
+        if (_roomDetailPanel is not VBoxContainer details || _serverChatFrame == null) return;
+        if (_threeColumns && _detailsScroll == null)
+        {
+            Control card = details.GetChild<Control>(0);
+            _detailsScroll = new ScrollContainer
+            {
+                Name = "MobileDetailsScroll", HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+                SizeFlagsVertical = SizeFlags.ExpandFill, FollowFocus = true
+            };
+            details.AddChild(_detailsScroll);
+            details.MoveChild(_detailsScroll, 0);
+            AttachChild(_detailsScroll, card);
+            details.GetChild<Control>(1).SizeFlagsVertical = SizeFlags.ShrinkEnd;
+        }
+        else if (!_threeColumns && _detailsScroll != null)
+        {
+            Control card = _detailsScroll.GetChild<Control>(0);
+            AttachChild(details, card);
+            details.MoveChild(card, 0);
+            details.RemoveChild(_detailsScroll);
+            _detailsScroll.QueueFree();
+            _detailsScroll = null;
+            details.GetChild<Control>(1).SizeFlagsVertical = SizeFlags.ExpandFill;
+        }
+        if (!_threeColumns && _serverChatFrame.GetParent() != _sidebarContainer)
+        {
+            _serverChatFrame.SetAnchorsAndOffsetsPreset(LayoutPreset.TopLeft);
+            AttachChild(_sidebarContainer, _serverChatFrame);
+        }
         foreach (Node child in _mainContentHost.GetChildren())
         {
             _mainContentHost.RemoveChild(child);
             child.QueueFree();
         }
 
-        if (_layoutMode == LobbyLayoutMode.Compact)
+        if (_threeColumns)
+        {
+            _compactSidebarScroll = null;
+            Control wrapper = new() { Name = "MobileLobbyColumns" };
+            _mainContentHost.AddChild(wrapper);
+            wrapper.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+            void Place(Control column, float left, float right)
+            {
+                column.GetParent()?.RemoveChild(column);
+                wrapper.AddChild(column);
+                column.AnchorLeft = left;
+                column.AnchorRight = right;
+                column.AnchorTop = 0;
+                column.AnchorBottom = 1;
+                column.OffsetLeft = left == 0 ? 0 : 4;
+                column.OffsetRight = right == 1 ? 0 : -4;
+                column.OffsetTop = column.OffsetBottom = 0;
+            }
+            Place(_roomStagePanel, 0, 0.50f);
+            Place(_sidebarContainer, 0.50f, 0.74f);
+            Place(_serverChatFrame, 0.74f, 1);
+        }
+        else if (_layoutMode == LobbyLayoutMode.Compact)
         {
             float sidebarFraction = _sidebarFraction;
             const float gapPx = 12f;
@@ -1989,7 +2043,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             return null;
         }
         return (_roomStagePanel != null && IsDescendantOf(focus, _roomStagePanel) ||
-                _sidebarContainer != null && IsDescendantOf(focus, _sidebarContainer))
+                _sidebarContainer != null && IsDescendantOf(focus, _sidebarContainer) ||
+                _serverChatFrame != null && IsDescendantOf(focus, _serverChatFrame))
             ? focus
             : null;
     }
@@ -2070,7 +2125,9 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         if (_scaleRoot == null) return viewport;
         int requested = _scaleChoice == 0 ? (_androidLayout ? 150 : 100) : _scaleChoice;
         // Keep a usable landscape canvas and leave the game window's own scale alone.
-        float limit = Math.Max(1f, Math.Min(viewport.X / 800f, viewport.Y / 390f));
+        bool fitColumns = _androidLayout && viewport.X >= 1060 && viewport.Y >= 440;
+        float limit = Math.Max(1f, Math.Min(viewport.X / (fitColumns ? 1060f : 800f),
+            viewport.Y / (fitColumns ? 440f : 390f)));
         float scale = Math.Min(requested / 100f, limit);
         _scaleRoot.Size = viewport / scale;
         _scaleRoot.Scale = Vector2.One * scale;
@@ -2095,7 +2152,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         bool compact = uiScale > 1.001f || size.X < 1180f || size.Y < 820f || aspectRatio < 1.34f;
         LobbyLayoutMode nextMode = compact ? LobbyLayoutMode.Compact : LobbyLayoutMode.Desktop;
         float split = _androidLayout ? Math.Clamp(340f / size.X, 0.30f, 0.40f) : compact ? 0.40f : 0.25f;
-        bool layoutChanged = _layoutMode != nextMode || !Mathf.IsEqualApprox(split, _sidebarFraction);
+        bool threeColumns = _androidLayout && size.X >= 1060f && size.Y >= 440f && _serverChatFrame?.Visible == true;
+        bool layoutChanged = _layoutMode != nextMode || threeColumns != _threeColumns
+            || (!threeColumns && !Mathf.IsEqualApprox(split, _sidebarFraction));
+        _threeColumns = threeColumns;
         _sidebarFraction = split;
         _layoutMode = nextMode;
 
@@ -2245,8 +2305,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         _serverChatPresentationRevision = revision;
         bool visible = state.Presentation != LanConnectServerChatPresentation.Unsupported;
+        bool visibilityChanged = _serverChatFrame.Visible != visible;
         _serverChatFrame.Visible = visible;
         _serverChatPanel.Visible = visible;
+        if (visibilityChanged && _androidLayout && _sidebarContainer?.GetParent() != null) ApplyResponsiveLayout();
         if (publishStateVisibility)
         {
             state.SetVisible(visible && IsInsideTree() && IsVisibleInTree());
@@ -2280,6 +2342,15 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
 
         bool compact = _layoutMode == LobbyLayoutMode.Compact;
+        if (_threeColumns)
+        {
+            _roomDetailPanel.CustomMinimumSize = Vector2.Zero;
+            _roomDetailPanel.SizeFlagsVertical = SizeFlags.ExpandFill;
+            _serverChatFrame.CustomMinimumSize = Vector2.Zero;
+            _serverChatFrame.SizeFlagsVertical = SizeFlags.ExpandFill;
+            _serverChatPanel?.SetCompactLayout(true);
+            return;
+        }
         _roomDetailPanel.CustomMinimumSize = new Vector2(0f, 380f);
         bool phone = compact && _androidLayout;
         _serverChatFrame.CustomMinimumSize = new Vector2(0f, phone ? 184f : compact ? 330f : 224f);

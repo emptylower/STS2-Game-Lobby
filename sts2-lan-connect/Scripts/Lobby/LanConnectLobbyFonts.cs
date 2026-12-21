@@ -8,9 +8,38 @@ internal static class LanConnectLobbyFonts
     private const string ChineseFontPath = "res://themes/fonts/zhs/noto_sans_mono_cjksc_regular_shared.tres";
     private static Font? _chineseFallback;
 
-    internal static void Apply(Control root, Font? primaryFont = null)
+    internal static void Apply(Control root, Font? primaryFont = null, bool highResolution = false)
     {
-        root.Theme = CreateTheme(root.Theme, primaryFont ?? root.GetThemeDefaultFont());
+        Theme theme = CreateTheme(root.Theme, primaryFont ?? root.GetThemeDefaultFont());
+        if (highResolution) theme.DefaultFont = ForScaledLobby(theme.DefaultFont);
+        root.Theme = theme;
+    }
+
+    // Control.Scale enlarges cached glyphs. Keep the higher resolution cache local
+    // to the lobby, including Chinese fallbacks, without changing shared game fonts.
+    internal static Font ForScaledLobby(Font source)
+    {
+        var copies = new System.Collections.Generic.Dictionary<Font, Font>();
+        Font Copy(Font font)
+        {
+            if (copies.TryGetValue(font, out var cached)) return cached;
+            var result = (Font)font.Duplicate();
+            copies.Add(font, result);
+            switch (result)
+            {
+                case FontFile file: file.Oversampling = 2f; break;
+                case SystemFont system: system.Oversampling = 2f; break;
+                case FontVariation variation when variation.BaseFont != null:
+                    variation.BaseFont = Copy(variation.BaseFont);
+                    break;
+            }
+            Godot.Collections.Array<Font> fallbacks = new();
+            foreach (var fallback in font.Fallbacks)
+                if (fallback != null) fallbacks.Add(Copy(fallback));
+            result.Fallbacks = fallbacks;
+            return result;
+        }
+        return Copy(source);
     }
 
     internal static void Apply(Window root, Font? primaryFont = null)

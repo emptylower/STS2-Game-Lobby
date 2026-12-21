@@ -12,6 +12,17 @@ public sealed class LanConnectLobbyServerPanelTests
     private const string BundledDefaultServer = "https://bundled-default.example";
 
     [TestCase]
+    public void Android_font_cache_does_not_change_the_game_font()
+    {
+        var original = new SystemFont { Oversampling = 1f };
+        var source = new FontVariation { BaseFont = original, Fallbacks = [original] };
+        var scaled = (FontVariation)LanConnectLobbyFonts.ForScaledLobby(source);
+        AssertThat(((SystemFont)scaled.BaseFont).Oversampling).IsEqual(2f);
+        AssertThat(((SystemFont)scaled.Fallbacks[0]).Oversampling).IsEqual(2f);
+        AssertThat(original.Oversampling).IsEqual(1f);
+    }
+
+    [TestCase]
     public async Task Android_lobby_scale_defaults_to_150_and_resizes_only_lobby_content()
     {
         using var fixture = await LobbyOverlayFixture.Create(new Vector2I(2400, 1080), LanConnectServerChatPresentation.Ready);
@@ -27,7 +38,7 @@ public sealed class LanConnectLobbyServerPanelTests
         }
         await Settle();
         AssertThat(root.Scale.X).IsEqual(1.5f);
-        AssertThat(overlay.TestState.SidebarRect.Size.X / 2400f).IsBetween(0.28f, 0.31f);
+        AssertThat(overlay.TestState.SidebarRect.Size.X / 2400f).IsBetween(0.22f, 0.25f);
         AssertThat(overlay.FindChildren("RoomCard_*", "", true, false).Count).IsBetween(5, 6);
         AssertThat(Find("OpenSettings").GetGlobalRect().Size.Y).IsGreaterEqual(66f);
         Find("OpenSettings").EmitSignal(Button.SignalName.Pressed);
@@ -37,6 +48,14 @@ public sealed class LanConnectLobbyServerPanelTests
             await Settle();
             AssertThat(root.Scale.X).IsEqual(percent == 0 ? 1.5f : percent / 100f);
             AssertThat(overlay.Scale.X).IsEqual(1f);
+            var state = overlay.TestState;
+            AssertThat(state.RoomStageRect.End.X).IsLess(state.RoomDetailRect.Position.X);
+            AssertThat(state.RoomDetailRect.End.X).IsLess(state.ServerChatRect.Position.X);
+            AssertThat(state.ServerChatRect.Position.Y).IsEqualApprox(state.RoomStageRect.Position.Y, 1f);
+            AssertThat(state.ServerChatRect.End.Y).IsEqualApprox(state.RoomStageRect.End.Y, 2f);
+            AssertThat(state.ServerChatRect.End.X).IsLessEqual(2400f);
+            AssertThat(Find("RoomActions").GetGlobalRect().End.Y).IsLess(state.RoomDetailRect.End.Y);
+            AssertThat(state.ServerChatPanelState.DraftRect.End.Y).IsLessEqual(1080f);
             AssertThat(Find("SettingsDialog").GetGlobalRect().End.X).IsEqualApprox(2400f, 2f);
             AssertThat(Find("CloseSettings").GetGlobalRect().End.Y).IsLess(1080f);
             AssertThat(Find("OpenSettings").GetGlobalRect().End.X).IsLess(2400f);
