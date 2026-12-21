@@ -11,6 +11,72 @@ public sealed class LanConnectLobbyServerPanelTests
 {
     private const string BundledDefaultServer = "https://bundled-default.example";
 
+    private static LobbyRoomSummary Sample(int id) => new()
+    {
+        RoomId = $"r{id}", RoomName = $"房间名称很长很长的房间 {id}", HostPlayerName = "玩家ABCDEFGHIJK",
+        Status = "open", RequiresPassword = true, MaxPlayers = 8, CurrentPlayers = 2,
+        Version = "v0.115.0", ModVersion = "0.6.4",
+        SavedRun = new LobbySavedRunInfo { Slots = [new LobbySavedRunSlot { IsConnected = id % 2 == 0 }] }
+    };
+
+    [TestCase(1920, 1080)]
+    [TestCase(1666, 1042)]
+    [TestCase(1280, 720)]
+    [TestCase(960, 540)]
+    [TestCase(844, 390)]
+    public async Task Room_pages_fit_and_continue_without_skipping(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        overlay.ApplyRoomSnapshot(Enumerable.Range(1, 24).Select(Sample).ToArray(), true);
+        int seen = 0;
+        for (int page = 0; page < 2; page++)
+        {
+            for (int i = 0; i < 4; i++) await fixture.Runner.AwaitIdleFrame();
+            var bounds = ((Control)overlay.FindChild("RoomListBounds", true, false)).GetGlobalRect();
+            var cards = overlay.FindChildren("RoomCard_*", "", true, false).OfType<Control>().ToArray();
+            AssertThat(cards.Length).IsGreater(0);
+            AssertThat(cards[0].FindChildren("*", "Label", true, false).OfType<Label>().First(l => l.Text.StartsWith("房间名称")).Size.X).IsGreater(38f);
+            if (height == 540) AssertThat(cards.Length).IsGreaterEqual(3);
+            if (height == 720) AssertThat(cards.Length).IsGreaterEqual(5);
+            if (height >= 1042) AssertThat(cards.Length).IsGreaterEqual(7);
+            foreach (Control card in cards)
+            {
+                AssertThat(card.GetMeta("room_id").AsString()).IsEqual($"r{++seen}");
+                AssertThat(card.GetGlobalRect().End.Y).IsLessEqual(Math.Min(bounds.End.Y, height) + 1f);
+                AssertThat(card.GetGlobalRect().End.X).IsLessEqual(bounds.End.X + 1f);
+                var labels = card.FindChildren("*", "Label", true, false).OfType<Label>().Select(l => l.Text).ToArray();
+                AssertThat(labels.Contains("需要密码")).IsTrue();
+                AssertThat(labels.Contains(seen % 2 == 0 ? "续局 · 暂无空位" : "续局 · 可接管 1")).IsTrue();
+            }
+            if (page == 0) overlay.FindChild("NextRooms", true, false).EmitSignal(Button.SignalName.Pressed);
+        }
+    }
+
+    [TestCase]
+    public async Task Room_refresh_preserves_selection_and_fills_vacancies_until_manual_refresh()
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(1920, 1080), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        string Order() => string.Join(",", overlay.FindChildren("RoomCard_*", "", true, false)
+            .Select(c => c.GetMeta("room_id").AsString()));
+        void Refresh(bool manual, params int[] ids) => overlay.ApplyRoomSnapshot(ids.Select(Sample).ToArray(), manual);
+        var caption = (Label)overlay.FindChild("RefreshRooms", true, false).FindChild("ButtonLabel", true, false);
+        Refresh(true, 1, 2, 3);
+        overlay.ClickRoomCardForTests("r3");
+        Refresh(false, 4, 3, 2, 1);
+        AssertThat(Order()).IsEqual("r1,r2,r3,r4");
+        Refresh(false, 5, 4, 3, 1);
+        AssertThat(Order()).IsEqual("r1,r5,r3,r4");
+        AssertThat(caption.Text.Contains("+2")).IsTrue();
+        AssertThat(overlay.RoomCardShowsSelectBadgeForTests("r3")).IsTrue();
+        Refresh(true, 5, 4, 3, 1);
+        AssertThat(Order()).IsEqual("r5,r4,r3,r1");
+        AssertThat(caption.Text.Contains("+")).IsFalse();
+        await fixture.Runner.AwaitIdleFrame();
+        await fixture.Runner.AwaitIdleFrame();
+    }
+
     [TestCase(1920, 1080)]
     [TestCase(960, 540)]
     public async Task Settings_overlay_preserves_lobby_geometry(int width, int height)
