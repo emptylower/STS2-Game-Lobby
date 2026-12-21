@@ -115,6 +115,7 @@ public sealed class LanConnectChatLocalizerTests
         "chat.accessibility.message_text",
         "chat.title.server",
         "chat.title.room",
+        "chat.action.copy",
         "chat.action.send",
         "chat.action.retry",
         "chat.action.resend",
@@ -361,6 +362,7 @@ public sealed class LanConnectChatLocalizerTests
 
     private static int CountOccurrences(string text, string value)
     {
+        value = value.Replace("\r\n", "\n");
         int count = 0;
         int offset = 0;
         while ((offset = text.IndexOf(value, offset, StringComparison.Ordinal)) >= 0)

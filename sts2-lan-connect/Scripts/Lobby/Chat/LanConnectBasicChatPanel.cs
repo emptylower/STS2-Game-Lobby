@@ -1381,6 +1381,8 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
             : BuildFlatMessageRow(state, message, index);
     }
 
+    internal Action<string> CopyMessageText { get; init; } = DisplayServer.ClipboardSet;
+
     private Control BuildLobbyMessageRow(
         LanConnectChatChannelState state,
         ServerChatMessageState message,
@@ -1413,9 +1415,46 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         metadata.AddChild(sender);
 
         Label timestamp = CreateLabel(message.SentAt.ToLocalTime().ToString("HH:mm"), 11, TextMutedColor);
-        metadata.AddChild(timestamp);
-
-        body.AddChild(BuildMessageContent(message));
+        LanConnectRichMessageView content = BuildMessageContent(message);
+        // Let the timestamp share the hit target without adding a line or taking draft focus.
+        Button copy = new()
+        {
+            Name = "CopyMessage", Flat = true, FocusMode = FocusModeEnum.None,
+            MouseDefaultCursorShape = CursorShape.PointingHand,
+            CustomMinimumSize = new Vector2(64, 16),
+            TooltipText = Localize("chat.action.copy"), AccessibilityName = Localize("chat.action.copy")
+        };
+        foreach (string stateName in new[] { "normal", "hover", "pressed", "focus" })
+            copy.AddThemeStyleboxOverride(stateName, new StyleBoxEmpty());
+        metadata.AddChild(copy);
+        timestamp.MouseFilter = MouseFilterEnum.Ignore;
+        timestamp.VerticalAlignment = VerticalAlignment.Center;
+        timestamp.HorizontalAlignment = HorizontalAlignment.Right;
+        copy.AddChild(timestamp);
+        timestamp.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        timestamp.OffsetLeft = 22;
+        Texture2D original = _icons.Get("copy", 14, TextMutedColor);
+        TextureRect glyph = new()
+        {
+            Name = "CopyGlyph", Texture = original, MouseFilter = MouseFilterEnum.Ignore,
+            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, StretchMode = TextureRect.StretchModeEnum.KeepCentered
+        };
+        copy.AddChild(glyph);
+        glyph.SetAnchorsAndOffsetsPreset(LayoutPreset.CenterLeft);
+        glyph.OffsetLeft = 0;
+        glyph.OffsetRight = 16;
+        glyph.OffsetTop = -8;
+        glyph.OffsetBottom = 8;
+        Godot.Timer reset = new() { OneShot = true, WaitTime = 1.5, IgnoreTimeScale = true };
+        copy.AddChild(reset);
+        reset.Timeout += () => glyph.Texture = original;
+        copy.Pressed += () =>
+        {
+            CopyMessageText(content.CopyText);
+            glyph.Texture = _icons.Get("check", 14, LanConnectLobbyThemes.Current.Palette.Success);
+            reset.Start();
+        };
+        body.AddChild(content);
 
         string deliveryText = DeliveryText(message);
         if (!string.IsNullOrEmpty(deliveryText))
@@ -1649,7 +1688,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
 
     private string PlainMessageSeparator() => IsChineseLocale() ? "：" : ": ";
 
-    private Control BuildMessageContent(ServerChatMessageState message)
+    private LanConnectRichMessageView BuildMessageContent(ServerChatMessageState message)
     {
         IReadOnlyList<LanConnectChatSegment> segments = message.Content?.Segments ??
             Array.Empty<LanConnectChatSegment>();
