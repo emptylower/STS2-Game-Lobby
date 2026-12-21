@@ -11,6 +11,41 @@ public sealed class LanConnectLobbyServerPanelTests
 {
     private const string BundledDefaultServer = "https://bundled-default.example";
 
+    [TestCase]
+    public async Task Android_lobby_scale_defaults_to_150_and_resizes_only_lobby_content()
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(2400, 1080), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        Control Find(string name) => (Control)overlay.FindChild(name, true, false);
+        var root = Find("LobbyScaleRoot");
+        AssertThat(root.Scale.X).IsEqual(1f);
+        overlay.SetAndroidLayoutForTests(true);
+        overlay.ApplyRoomSnapshot(Enumerable.Range(1, 16).Select(Sample).ToArray(), true);
+        async Task Settle()
+        {
+            for (int i = 0; i < 6; i++) await fixture.Runner.AwaitIdleFrame();
+        }
+        await Settle();
+        AssertThat(root.Scale.X).IsEqual(1.5f);
+        AssertThat(overlay.TestState.SidebarRect.Size.X / 2400f).IsBetween(0.28f, 0.31f);
+        AssertThat(overlay.FindChildren("RoomCard_*", "", true, false).Count).IsBetween(5, 6);
+        AssertThat(Find("OpenSettings").GetGlobalRect().Size.Y).IsGreaterEqual(66f);
+        Find("OpenSettings").EmitSignal(Button.SignalName.Pressed);
+        foreach (int percent in new[] { 100, 125, 150, 175, 200, 0 })
+        {
+            Find($"LobbyScale{percent}").EmitSignal(Button.SignalName.Pressed);
+            await Settle();
+            AssertThat(root.Scale.X).IsEqual(percent == 0 ? 1.5f : percent / 100f);
+            AssertThat(overlay.Scale.X).IsEqual(1f);
+            AssertThat(Find("SettingsDialog").GetGlobalRect().End.X).IsEqualApprox(2400f, 2f);
+            AssertThat(Find("CloseSettings").GetGlobalRect().End.Y).IsLess(1080f);
+            AssertThat(Find("OpenSettings").GetGlobalRect().End.X).IsLess(2400f);
+            AssertThat(Find("RoomListFrame").GetGlobalRect().End.Y).IsLessEqual(1080f);
+        }
+        Find("CloseSettings").EmitSignal(Button.SignalName.Pressed);
+        await Settle();
+    }
+
     [TestCase(1666, 1042)]
     [TestCase(1280, 820)]
     [TestCase(844, 390)]

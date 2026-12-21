@@ -46,6 +46,8 @@ internal sealed class LanConnectConfigData
 
     public string LastUsedServerAddress { get; set; } = string.Empty;
 
+    public int LobbyScalePercent { get; set; } // 0 follows the platform default.
+
     /// <summary>Selected lobby theme id (see LanConnectLobbyThemes). Empty = default.</summary>
     public string LobbyThemeId { get; set; } = string.Empty;
 }
@@ -404,6 +406,20 @@ internal static class LanConnectConfig
                 static (data, next) => data.LastUsedServerAddress = next,
                 static data => data.LastUsedServerAddress,
                 value?.Trim() ?? string.Empty);
+        }
+    }
+
+    public static int LobbyScalePercent
+    {
+        get { lock (Sync) return _data.LobbyScalePercent; }
+        set
+        {
+            lock (Sync)
+            {
+                if (_data.LobbyScalePercent == value) return;
+                _data.LobbyScalePercent = value;
+                SaveUnsafe();
+            }
         }
     }
 

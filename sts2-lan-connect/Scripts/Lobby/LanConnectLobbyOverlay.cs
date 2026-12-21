@@ -281,6 +281,13 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private long _serverChatPresentationRevision = -1;
     private bool _testMode;
     private float? _uiScaleOverride;
+    private Control? _scaleRoot;
+    private Label? _scaleLabel;
+    private readonly Dictionary<int, Button> _scaleButtons = new();
+    private bool _androidLayout;
+    private int _scaleChoice;
+    private float _sidebarFraction = 0.25f;
+    private static readonly int[] ScaleChoices = [0, 100, 125, 150, 175, 200];
     private LanConnectLanHostModeAvailability? _testCreateGameModeAvailability;
     private Action<string, string>? _testCreateGameModePopup;
 
@@ -1113,9 +1120,15 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         backdrop.SetAnchorsPreset(LayoutPreset.FullRect);
         AddChild(backdrop);
 
+        _androidLayout = OperatingSystem.IsAndroid() || OS.GetName() == "Android";
+        int savedScale = _testMode ? 0 : LanConnectConfig.LobbyScalePercent;
+        _scaleChoice = ScaleChoices.Contains(savedScale) ? savedScale : 0;
+        _scaleRoot = new Control { Name = "LobbyScaleRoot", MouseFilter = MouseFilterEnum.Ignore };
+        AddChild(_scaleRoot);
+
         _frameMargin = new MarginContainer();
         _frameMargin.SetAnchorsPreset(LayoutPreset.FullRect);
-        AddChild(_frameMargin);
+        _scaleRoot.AddChild(_frameMargin);
 
         VBoxContainer root = new()
         {
@@ -1131,15 +1144,15 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         ApplyPassiveMouseFilterRecursive(root);
 
         _settingsSection = BuildSettingsSection();
-        AddChild(_settingsSection);
-        AddChild(BuildCreateDialog());
-        AddChild(BuildCreateGuardDialog());
-        AddChild(BuildJoinPasswordDialog());
-        AddChild(BuildProgressDialog());
-        AddChild(BuildResumeSlotDialog());
-        AddChild(BuildFilterDialog());
-        AddChild(BuildInviteConfirmDialog());
-        AddChild(BuildThemeMenu());
+        _scaleRoot.AddChild(_settingsSection);
+        _scaleRoot.AddChild(BuildCreateDialog());
+        _scaleRoot.AddChild(BuildCreateGuardDialog());
+        _scaleRoot.AddChild(BuildJoinPasswordDialog());
+        _scaleRoot.AddChild(BuildProgressDialog());
+        _scaleRoot.AddChild(BuildResumeSlotDialog());
+        _scaleRoot.AddChild(BuildFilterDialog());
+        _scaleRoot.AddChild(BuildInviteConfirmDialog());
+        _scaleRoot.AddChild(BuildThemeMenu());
         ApplyResponsiveLayout();
     }
 
@@ -1294,6 +1307,25 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     {
         Control section = CreateDialogShell(out VBoxContainer body, spacious: true, settings: true);
         section.Name = "SettingsDialog";
+
+        _scaleLabel = CreateBodyLabel("大厅缩放");
+        body.AddChild(_scaleLabel);
+        HFlowContainer choices = new();
+        choices.AddThemeConstantOverride("h_separation", 8);
+        choices.AddThemeConstantOverride("v_separation", 6);
+        body.AddChild(choices);
+        foreach (int percent in ScaleChoices)
+        {
+            var chip = CreateFilterToggleButton(percent == 0 ? "自动" : $"{percent}%", () =>
+            {
+                _scaleChoice = percent;
+                ApplyResponsiveLayout();
+                if (!_testMode) LanConnectConfig.LobbyScalePercent = percent;
+            });
+            chip.Name = $"LobbyScale{percent}";
+            _scaleButtons.Add(percent, chip);
+            choices.AddChild(chip);
+        }
 
         Label intro = CreateBodyLabel("普通玩家默认走内置大厅服务。开发网络设置保留 HTTP 覆盖与建房令牌，默认不会在界面里明文回显。\n服务器地址只会在显式应用后切换。 ");
         intro.AutowrapMode = TextServer.AutowrapMode.WordSmart;
@@ -1865,7 +1897,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         if (_layoutMode == LobbyLayoutMode.Compact)
         {
-            const float sidebarFraction = 0.4f;
+            float sidebarFraction = _sidebarFraction;
             const float gapPx = 12f;
             float halfGap = gapPx / 2f;
             Control wrapper = new()
@@ -1909,7 +1941,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             _compactSidebarScroll = null;
             // Anchor-based proportional layout: use a plain Control wrapper
             // so the cleanup loop frees the wrapper, not the panels themselves.
-            const float sidebarFraction = 0.25f;    // sidebar = 25% of width (3:1 ratio)
+            float sidebarFraction = _sidebarFraction;
             const float gapPx = 12f;
             float halfGap = gapPx / 2f;
 
@@ -1926,7 +1958,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             wrapper.AddChild(_roomStagePanel);
             wrapper.AddChild(_sidebarContainer);
 
-            // Room list: left 0% → 75%, full height
+            // Both columns share the same split and outer height.
             _roomStagePanel.AnchorLeft = 0f;
             _roomStagePanel.AnchorRight = 1f - sidebarFraction;
             _roomStagePanel.AnchorTop = 0f;
@@ -1936,7 +1968,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             _roomStagePanel.OffsetTop = 0f;
             _roomStagePanel.OffsetBottom = 0f;
 
-            // Sidebar: right 75% → 100%, full height
             _sidebarContainer.AnchorLeft = 1f - sidebarFraction;
             _sidebarContainer.AnchorRight = 1f;
             _sidebarContainer.AnchorTop = 0f;
@@ -2028,6 +2059,28 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         parent.AddChild(child);
     }
 
+    internal void SetAndroidLayoutForTests(bool android)
+    {
+        _androidLayout = android;
+        ApplyResponsiveLayout();
+    }
+
+    private Vector2 ApplyLobbyScale(Vector2 viewport)
+    {
+        if (_scaleRoot == null) return viewport;
+        int requested = _scaleChoice == 0 ? (_androidLayout ? 150 : 100) : _scaleChoice;
+        // Keep a usable landscape canvas and leave the game window's own scale alone.
+        float limit = Math.Max(1f, Math.Min(viewport.X / 800f, viewport.Y / 390f));
+        float scale = Math.Min(requested / 100f, limit);
+        _scaleRoot.Size = viewport / scale;
+        _scaleRoot.Scale = Vector2.One * scale;
+        SetLabelText(_scaleLabel, $"大厅缩放  ·  {scale * 100:0}%" +
+            (scale < requested / 100f ? "（已适配窗口）" : ""));
+        foreach (var (value, chip) in _scaleButtons)
+            ApplyFilterChipStyle(chip, value == _scaleChoice);
+        return _scaleRoot.Size;
+    }
+
     private void ApplyResponsiveLayout()
     {
         if (!IsInsideTree())
@@ -2036,11 +2089,14 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
 
         Vector2 size = Size.X > 0f && Size.Y > 0f ? Size : GetViewportRect().Size;
+        size = ApplyLobbyScale(size);
         float aspectRatio = size.Y <= 0f ? 1f : size.X / size.Y;
         float uiScale = _uiScaleOverride ?? Math.Max(1f, GetWindow()?.ContentScaleFactor ?? 1f);
         bool compact = uiScale > 1.001f || size.X < 1180f || size.Y < 820f || aspectRatio < 1.34f;
         LobbyLayoutMode nextMode = compact ? LobbyLayoutMode.Compact : LobbyLayoutMode.Desktop;
-        bool layoutChanged = _layoutMode != nextMode;
+        float split = _androidLayout ? Math.Clamp(340f / size.X, 0.30f, 0.40f) : compact ? 0.40f : 0.25f;
+        bool layoutChanged = _layoutMode != nextMode || !Mathf.IsEqualApprox(split, _sidebarFraction);
+        _sidebarFraction = split;
         _layoutMode = nextMode;
 
         if (_frameMargin != null)
@@ -2225,9 +2281,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         bool compact = _layoutMode == LobbyLayoutMode.Compact;
         _roomDetailPanel.CustomMinimumSize = new Vector2(0f, 380f);
-        _serverChatFrame.CustomMinimumSize = new Vector2(0f, compact ? 330f : 224f);
+        bool phone = compact && _androidLayout;
+        _serverChatFrame.CustomMinimumSize = new Vector2(0f, phone ? 184f : compact ? 330f : 224f);
         _roomDetailPanel.SizeFlagsVertical = compact || _serverChatFrame.Visible ? SizeFlags.ShrinkBegin : SizeFlags.ExpandFill;
-        _serverChatFrame.SizeFlagsVertical = compact ? SizeFlags.ShrinkBegin : SizeFlags.ExpandFill;
+        _serverChatFrame.SizeFlagsVertical = compact && !phone ? SizeFlags.ShrinkBegin : SizeFlags.ExpandFill;
         _roomDetailPanel.SizeFlagsStretchRatio = 1f;
         _serverChatFrame.SizeFlagsStretchRatio = 1.15f;
         _serverChatPanel?.SetCompactLayout(compact);
@@ -3023,10 +3080,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         Vector2 minimum = _themeMenuPanel.GetCombinedMinimumSize();
         panelSize = new Vector2(Math.Max(panelSize.X, minimum.X), Math.Max(panelSize.Y, minimum.Y));
 
-        Rect2 anchor = _themeButton.GetGlobalRect();
-        Vector2 origin = new(
-            anchor.End.X - panelSize.X - GlobalPosition.X,
-            anchor.End.Y + 6f - GlobalPosition.Y);
+        Vector2 anchor = _themeMenuContainer.GetGlobalTransform().AffineInverse() * _themeButton.GetGlobalRect().End;
+        Vector2 origin = new(anchor.X - panelSize.X, anchor.Y + 6f);
 
         Vector2 bounds = _themeMenuContainer.Size;
         if (bounds.X > 0f && bounds.Y > 0f)

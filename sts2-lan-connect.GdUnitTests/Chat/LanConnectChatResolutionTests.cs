@@ -143,6 +143,21 @@ public sealed class LanConnectChatResolutionTests
     }
 
     [TestCase]
+    public async Task Scaling_lobby_leaves_in_game_chat_geometry_unchanged()
+    {
+        using var fixture = await ChatUiFixture.Create(new Vector2I(2400, 1080), 1f);
+        var before = fixture.Room.TestState;
+        fixture.Lobby.SetAndroidLayoutForTests(true);
+        await fixture.AwaitTwoFrames();
+        AssertThat(fixture.Lobby.GetNode<Control>("LobbyScaleRoot").Scale.X).IsEqual(1.5f);
+        var after = fixture.Room.TestState;
+        AssertThat(after.PanelRect).IsEqual(before.PanelRect);
+        AssertThat(after.MessagesRect).IsEqual(before.MessagesRect);
+        AssertThat(after.DraftRect).IsEqual(before.DraftRect);
+        AssertThat(after.SendRect).IsEqual(before.SendRect);
+    }
+
+    [TestCase]
     public async Task Every_retry_focus_target_scrolls_fully_into_its_messages_viewport()
     {
         using ChatUiFixture fixture = await ChatUiFixture.Create(new Vector2I(1280, 720), 1f);
