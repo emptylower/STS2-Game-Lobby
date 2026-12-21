@@ -4134,7 +4134,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             SizeFlagsVertical = SizeFlags.ShrinkCenter
         };
         playerGroup.AddThemeConstantOverride("separation", 4);
-        row.AddChild(playerGroup);
 
         GlyphIcon peopleIcon = new()
         {
@@ -4144,11 +4143,14 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         };
         playerGroup.AddChild(peopleIcon);
         Label playerCount = CreateMetaLabel($"{room.CurrentPlayers}/{room.MaxPlayers}");
+        playerCount.HorizontalAlignment = HorizontalAlignment.Right;
         playerGroup.Name = "Players";
         playerGroup.AddChild(playerCount);
         Label resume = CreateMetaLabel(string.Empty);
         resume.Name = "Resume";
+        resume.HorizontalAlignment = HorizontalAlignment.Right;
         row.AddChild(resume);
+        row.AddChild(playerGroup);
         if (room.SavedRun != null)
         {
             int slots = GetAvailableSavedRunSlots(room).Count;

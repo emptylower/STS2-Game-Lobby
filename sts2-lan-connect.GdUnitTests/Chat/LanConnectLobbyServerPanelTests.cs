@@ -127,6 +127,15 @@ public sealed class LanConnectLobbyServerPanelTests
             var positions = rows.Select(row => row.GetNode<Control>(name).GetGlobalRect().Position.X).ToArray();
             AssertThat(positions.Max() - positions.Min()).IsLessEqual(1f);
         }
+        foreach (Control row in rows)
+        {
+            var resume = row.GetNode<Label>("Resume");
+            var players = row.GetNode<Control>("Players");
+            AssertThat(resume.HorizontalAlignment == HorizontalAlignment.Right).IsTrue();
+            AssertThat(resume.GetGlobalRect().End.X).IsLess(players.GetGlobalRect().Position.X);
+            AssertThat(players.GetGlobalRect().End.X).IsEqualApprox(row.GetGlobalRect().End.X, 1f);
+            AssertThat(players.GetChild<Label>(1).HorizontalAlignment == HorizontalAlignment.Right).IsTrue();
+        }
         if (width > 1000)
         {
             Label mod = rows[2].GetNode<Label>("Mod");
