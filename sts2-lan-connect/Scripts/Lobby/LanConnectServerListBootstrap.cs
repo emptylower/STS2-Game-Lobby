@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -22,6 +23,7 @@ internal sealed class ServerListEntry
     // Live metrics from `/peers/metrics`, populated by PingAllAsync after the
     // initial pre-warmed gather. All nullable — older v0.2/v0.3 nodes don't
     // expose this endpoint and the picker must render gracefully without it.
+    public bool Enriched { get; set; }
     public int? Rooms { get; set; }
     public double? CurrentBandwidthMbps { get; set; }
     public double? BandwidthCapacityMbps { get; set; }
@@ -56,7 +58,7 @@ internal static class LanConnectServerListBootstrap
                 continue;
             }
 
-            byAddr[cachedPeer.Address] = new ServerListEntry
+            byAddr[NormalizeAddress(cachedPeer.Address)] = new ServerListEntry
             {
                 Address = cachedPeer.Address,
                 DisplayName = cachedPeer.DisplayName,
@@ -67,12 +69,12 @@ internal static class LanConnectServerListBootstrap
 
         foreach (var seedAddress in LanConnectLobbyEndpointDefaults.GetSeedPeers())
         {
-            if (string.IsNullOrWhiteSpace(seedAddress) || byAddr.ContainsKey(seedAddress))
+            if (string.IsNullOrWhiteSpace(seedAddress) || byAddr.ContainsKey(NormalizeAddress(seedAddress)))
             {
                 continue;
             }
 
-            byAddr[seedAddress] = new ServerListEntry
+            byAddr[NormalizeAddress(seedAddress)] = new ServerListEntry
             {
                 Address = seedAddress,
                 Source = "seed",
@@ -93,12 +95,12 @@ internal static class LanConnectServerListBootstrap
         var byAddr = new Dictionary<string, ServerListEntry>(StringComparer.OrdinalIgnoreCase);
         foreach (var cfEntry in cfList)
         {
-            if (string.IsNullOrWhiteSpace(cfEntry.Address) || byAddr.ContainsKey(cfEntry.Address))
+            if (string.IsNullOrWhiteSpace(cfEntry.Address) || byAddr.ContainsKey(NormalizeAddress(cfEntry.Address)))
             {
                 continue;
             }
 
-            byAddr[cfEntry.Address] = new ServerListEntry
+            byAddr[NormalizeAddress(cfEntry.Address)] = new ServerListEntry
             {
                 Address = cfEntry.Address,
                 DisplayName = cfEntry.DisplayName,
@@ -149,39 +151,63 @@ internal static class LanConnectServerListBootstrap
         return result;
     }
 
-    public static async Task PingAllAsync(IEnumerable<ServerListEntry> entries, CancellationToken ct = default)
+    public static async Task PingAllAsync(IEnumerable<ServerListEntry> entries, CancellationToken ct = default,
+        Action<ServerListEntry>? onUpdate = null)
     {
-        var entryList = entries
-            .Where(entry => !string.IsNullOrWhiteSpace(entry.Address))
-            .ToList();
-
-        var tasks = entryList.Select(async entry =>
+        using var client = new HttpClient(new HttpClientHandler { UseCookies = false })
         {
-            // Latency probe and the metrics/version snapshot run in parallel —
-            // they hit different endpoints and share no state.
-            var probeTask = LanConnectPeerPing.ProbeAsync(entry.Address, ct);
-            var snapshotTask = LanConnectPeerMetricsClient.FetchSnapshotAsync(entry.Address, ct);
-            await Task.WhenAll(probeTask, snapshotTask);
+            Timeout = TimeSpan.FromSeconds(2)
+        };
+        await Task.WhenAll(entries.Where(e => !string.IsNullOrWhiteSpace(e.Address))
+            .Select(e => EnrichAsync(e, client, ct, onUpdate)));
+    }
 
-            PeerProbeResult result = probeTask.Result;
+    internal static async Task EnrichAsync(ServerListEntry entry, HttpClient client, CancellationToken ct,
+        Action<ServerListEntry>? onUpdate)
+    {
+        // One lazy legacy response serves version detection and the first latency sample.
+        var legacy = new Lazy<Task<(int? Ms, string? Body)>>(
+            () => LanConnectPeerMetricsClient.ReadLegacyProbeAsync(client, entry.Address, ct));
+        bool namedByMetrics = false;
+        void PublishPing(PeerProbeResult result)
+        {
+            if (ct.IsCancellationRequested) return;
             entry.PingMs = result.Ms >= 0 ? result.Ms : null;
             entry.Bucket = result.Bucket;
             entry.ProbeState = result.Ms >= 0 ? ServerProbeState.Reachable : ServerProbeState.Unreachable;
-            // Probe is the freshest source — it's a live round-trip to the
-            // server itself. Prefer it over the CF/cache value when present so
-            // operator name changes propagate immediately in the picker
-            // without waiting for the next CF aggregation cycle.
-            if (!string.IsNullOrWhiteSpace(result.DisplayName))
-            {
+            if (!namedByMetrics && !string.IsNullOrWhiteSpace(result.DisplayName))
                 entry.DisplayName = result.DisplayName;
-            }
+            onUpdate?.Invoke(entry);
+        }
 
-            LanConnectPeerMetricsClient.PeerDiscoverySnapshot snapshot = snapshotTask.Result;
+        void PublishMetrics(PeerMetricsResponse metrics)
+        {
+            if (ct.IsCancellationRequested) return;
+            namedByMetrics = !string.IsNullOrWhiteSpace(metrics.DisplayName);
+            ApplyMetrics(entry, metrics);
+            onUpdate?.Invoke(entry);
+        }
+
+        async Task Ping()
+        {
+            var result = await LanConnectPeerPing.ProbeAsync(entry.Address, client, ct, PublishPing, legacy);
+            PublishPing(result);
+        }
+
+        async Task Snapshot()
+        {
+            var snapshot = await LanConnectPeerMetricsClient.FetchSnapshotAsync(
+                entry.Address, client, ct, PublishMetrics, legacy);
+            if (ct.IsCancellationRequested) return;
             entry.Version = snapshot.Version;
             if (snapshot.Metrics != null) ApplyMetrics(entry, snapshot.Metrics);
-        }).ToList();
+            onUpdate?.Invoke(entry);
+        }
 
-        await Task.WhenAll(tasks);
+        await Task.WhenAll(Ping(), Snapshot());
+        if (ct.IsCancellationRequested) return;
+        entry.Enriched = true;
+        onUpdate?.Invoke(entry);
     }
 
     internal static void EnsureFeaturedServer(List<ServerListEntry> entries)

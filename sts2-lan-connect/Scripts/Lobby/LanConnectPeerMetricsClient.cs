@@ -52,10 +52,12 @@ internal static class LanConnectPeerMetricsClient
     // (legacy fallback); its single response feeds both the version inference
     // and the mod-sync backfill. A reported metrics version is never overridden
     // by an older or failing probe.
-    private static async Task<PeerDiscoverySnapshot> FetchSnapshotAsync(
+    internal static async Task<PeerDiscoverySnapshot> FetchSnapshotAsync(
         string baseUrl,
         HttpClient client,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<PeerMetricsResponse>? onMetrics = null,
+        Lazy<Task<(int? Ms, string? Body)>>? legacy = null)
     {
         if (string.IsNullOrWhiteSpace(baseUrl)) return new PeerDiscoverySnapshot(null, ServerVersionInfo.Unknown);
         string trimmed = baseUrl.TrimEnd('/');
@@ -77,6 +79,7 @@ internal static class LanConnectPeerMetricsClient
                 // the snapshot continues with metrics = null.
             }
 
+            if (metrics != null && !ct.IsCancellationRequested) onMetrics?.Invoke(metrics);
             ServerVersionInfo? reported = LanConnectServerVersionResolver.FromReported(metrics?.ServiceVersion);
             bool needsProbe = reported == null || (metrics != null && metrics.ModSyncProtocolVersion <= 0);
             if (!needsProbe)
@@ -95,10 +98,9 @@ internal static class LanConnectPeerMetricsClient
             ServerVersionInfo probeVersion = ServerVersionInfo.Unknown;
             try
             {
-                using var probeResponse = await client.GetAsync($"{trimmed}/probe", ct);
-                if (probeResponse.IsSuccessStatusCode)
+                string? probeText = (await (legacy?.Value ?? ReadLegacyProbeAsync(client, trimmed, ct))).Body;
+                if (probeText != null)
                 {
-                    string probeText = await probeResponse.Content.ReadAsStringAsync(ct);
                     LobbyProbeResponse? probe = JsonSerializer.Deserialize<LobbyProbeResponse>(probeText, LanConnectJson.Options);
                     probeVersion = LanConnectServerVersionResolver.FromProbe(probe);
                     if (metrics != null &&
@@ -123,5 +125,22 @@ internal static class LanConnectPeerMetricsClient
         {
             return new PeerDiscoverySnapshot(null, ServerVersionInfo.Unknown);
         }
+    }
+
+    internal static async Task<(int? Ms, string? Body)> ReadLegacyProbeAsync(
+        HttpClient client, string address, CancellationToken ct)
+    {
+        try
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            using var response = await client.GetAsync($"{address.TrimEnd('/')}/probe", ct);
+            if (response.IsSuccessStatusCode)
+                return ((int)clock.ElapsedMilliseconds, await response.Content.ReadAsStringAsync(ct));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or UriFormatException)
+        {
+            // A failed fallback must not discard a valid metrics response.
+        }
+        return (null, null);
     }
 }

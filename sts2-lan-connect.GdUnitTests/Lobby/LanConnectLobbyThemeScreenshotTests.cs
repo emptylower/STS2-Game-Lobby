@@ -94,10 +94,15 @@ public sealed class LanConnectLobbyThemeScreenshotTests
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-1")).IsTrue();
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-3")).IsFalse();
 
+                ulong[] CardIds() => overlay.FindChildren("RoomCard_*", "", true, false)
+                    .Select(node => node.GetInstanceId()).ToArray();
+                ulong[] before = CardIds();
+                AssertThat(before.Length > 0).IsTrue();
                 overlay.ClickRoomCardForTests("room-3");
                 await runner.AwaitIdleFrame();
                 await runner.AwaitIdleFrame();
 
+                AssertThat(CardIds().SequenceEqual(before)).IsTrue();
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-3")).IsTrue();
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-1")).IsFalse();
             }
@@ -105,6 +110,35 @@ public sealed class LanConnectLobbyThemeScreenshotTests
         finally
         {
             LanConnectLobbyThemes.SetForTests(LanConnectLobbyThemes.Default);
+        }
+    }
+
+    [TestCase]
+    public async Task Refresh_keeps_action_status_and_chat_bounds_stable()
+    {
+        (LanConnectLobbyOverlay overlay, ISceneRunner runner) = await BuildOverlay();
+        using (runner)
+        {
+            var box = (Control)overlay.FindChild("ActionStatusBox", true, false);
+            Rect2 initial = box.GetGlobalRect();
+            Rect2 chat = overlay.TestState.ServerChatRect;
+            AssertThat(initial.Size.Y > 0 && chat.Size.Y > 0).IsTrue();
+            foreach (bool busy in new[] { true, false, true, false })
+            {
+                overlay.SetRefreshInFlightForTests(busy);
+                await runner.AwaitIdleFrame();
+                await runner.AwaitIdleFrame();
+                AssertThat(box.GetGlobalRect().IsEqualApprox(initial)).IsTrue();
+                AssertThat(overlay.TestState.ServerChatRect.IsEqualApprox(chat)).IsTrue();
+                Control sync = (Control)box.FindChild("SyncStatus", true, false);
+                AssertThat(sync.IsVisibleInTree()).IsTrue();
+                AssertThat(sync.TooltipText.Contains("正在同步")).IsEqual(busy);
+                foreach (string name in new[] { "CreateStatus", "JoinStatus" })
+                {
+                    Control cell = (Control)box.FindChild(name, true, false);
+                    AssertThat(cell.GetGlobalRect().Position.Y).IsEqual(sync.GetGlobalRect().Position.Y);
+                }
+            }
         }
     }
 

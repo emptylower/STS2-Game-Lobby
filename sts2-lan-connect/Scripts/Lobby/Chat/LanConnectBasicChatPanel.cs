@@ -146,7 +146,8 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
     private readonly HashSet<SendOperationKey> _sendInFlight = new();
     private readonly HashSet<RetryOperationKey> _retryInFlight = new();
     private long _renderedRevision = -1;
-    private string? _renderedMessageFingerprint;
+    private List<string>? _renderedRows;
+    private long _messageLayoutGeneration;
     private long _bindingGeneration;
     private long _boundContextGeneration;
     private long _scrollInteractionGeneration;
@@ -453,7 +454,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         _retry = retry;
         _blockingModalVisible = blockingModalVisible ?? NeverBlocking;
         _renderedRevision = -1;
-        _renderedMessageFingerprint = null;
+        _renderedRows = null;
         ClearOperationStatus();
         _pendingUnknownConfirmation = null;
         // Only notices that arrive while this channel is bound may surface; anything recorded
@@ -508,7 +509,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         _combatRenderContext = null;
         _combatRenderContextInitialized = false;
         _renderedRevision = -1;
-        _renderedMessageFingerprint = null;
+        _renderedRows = null;
         UpdateCombatRenderContext();
         if (_state != null && IsInsideTree())
         {
@@ -858,7 +859,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         }
 
         HBoxContainer titleRow = new();
-        titleRow.AddThemeConstantOverride("separation", 10);
+        titleRow.AddThemeConstantOverride("separation", UsesLobbyStyle ? 8 : 10);
         messagesContainer.AddChild(titleRow);
 
         if (UsesLobbyStyle)
@@ -1210,7 +1211,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
             ReferenceEquals(key.State, _state) && key.ContextGeneration != currentContext);
         _boundContextGeneration = currentContext;
         _renderedRevision = -1;
-        _renderedMessageFingerprint = null;
+        _renderedRows = null;
         ClearOperationStatus();
         _pendingUnknownConfirmation = null;
         _seenModerationNoticeSequence = _state.ModerationNoticeSequence;
@@ -1270,43 +1271,74 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         }
         bool atBottom = state.IsAtBottom;
         double scrollOffset = state.ScrollOffset;
-        string focusedMessageControlName = FocusedDescendantName(_messagesList);
-        string messageFingerprint = BuildMessageFingerprint(state, visibleMessages);
-        bool rebuildMessages = !string.Equals(
-            _renderedMessageFingerprint,
-            messageFingerprint,
-            StringComparison.Ordinal);
-        _suppressScrollChange = true;
-        if (rebuildMessages)
+        List<string> fingerprints = BuildRowFingerprints(state, visibleMessages);
+        bool changed = _renderedRows == null || !_renderedRows.SequenceEqual(fingerprints);
+        string focusedMessageControlName = changed ? FocusedDescendantName(_messagesList) : string.Empty;
+        Control? anchor = null;
+        float anchorY = 0;
+        if (changed)
         {
-            _itemPreview?.Invalidate(LanConnectItemPreviewInvalidation.MessageRemoved);
-            foreach (Node child in _messagesList.GetChildren())
+            _messageLayoutGeneration++;
+            _suppressScrollChange = true;
+            try
             {
-                _messagesList.RemoveChild(child);
-                child.Free();
-            }
+                var plan = ChatRowPlan.Build(_renderedRows, fingerprints);
+                var previous = _messagesList.GetChildren();
+                if (plan.Removed.Count > 0 || _renderedRows == null)
+                    _itemPreview?.Invalidate(LanConnectItemPreviewInvalidation.MessageRemoved);
 
-            if (visibleMessages.Count == 0)
-            {
-                Label empty = CreateLabel(Localize("chat.empty"), 13, TextMutedColor);
-                empty.HorizontalAlignment = HorizontalAlignment.Center;
-                _messagesList.AddChild(empty);
-            }
-            else
-            {
-                for (int index = 0; index < visibleMessages.Count; index++)
+                if (_renderedRows == null || _renderedRows.Count == 0)
                 {
-                    _messagesList.AddChild(BuildMessageRow(state, visibleMessages[index], index));
+                    foreach (Node child in previous)
+                    {
+                        _messagesList.RemoveChild(child);
+                        child.QueueFree();
+                    }
                 }
-            }
-            _renderedMessageFingerprint = messageFingerprint;
-        }
+                else
+                {
+                    foreach (int old in plan.Removed)
+                    {
+                        _messagesList.RemoveChild(previous[old]);
+                        previous[old].QueueFree();
+                    }
+                    // Release index-based names before a prepend, eviction or reorder.
+                    for (int i = 0; i < plan.Source.Length; i++)
+                    {
+                        int old = plan.Source[i];
+                        if (old < 0) continue;
+                        Control row = (Control)previous[old];
+                        if (!atBottom && anchor == null && row.Position.Y + row.Size.Y > scrollOffset)
+                        {
+                            anchor = row;
+                            anchorY = row.Position.Y;
+                        }
+                        if (old != i) row.Name = $"MovingChatRow{old}";
+                    }
+                }
 
-        if (_messagesScroll?.GetVScrollBar() is ScrollBar bar)
-        {
-            bar.Value = atBottom ? BottomValue(bar) : scrollOffset;
+                if (visibleMessages.Count == 0)
+                {
+                    Label empty = CreateLabel(Localize("chat.empty"), 13, TextMutedColor);
+                    empty.HorizontalAlignment = HorizontalAlignment.Center;
+                    _messagesList.AddChild(empty);
+                }
+                for (int i = 0; i < visibleMessages.Count; i++)
+                {
+                    int old = plan.Source[i];
+                    if (old == i && previous[old].GetIndex() == i) continue;
+                    Control row = old < 0 ? BuildMessageRow(state, visibleMessages[i], i) : (Control)previous[old];
+                    if (old < 0) _messagesList.AddChild(row);
+                    else if (old != i) row.Name = $"ChatMessageRow{i}";
+                    if (row.GetIndex() != i) _messagesList.MoveChild(row, i);
+                }
+                _renderedRows = fingerprints;
+            }
+            finally
+            {
+                _suppressScrollChange = false;
+            }
         }
-        _suppressScrollChange = false;
 
         if (!IsBindingCurrent(binding))
         {
@@ -1316,21 +1348,22 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         _draftEditor.UpdateBudgetContext(
             state.EnabledRichFeatures,
             LanConnectConfig.GetEffectivePlayerDisplayName());
-        RestoreMessageFocus(binding, focusedMessageControlName);
+        if (changed) RestoreMessageFocus(binding, focusedMessageControlName);
         UpdateAvailability();
         UpdateNewMessagesButton();
         _renderedRevision = renderedRevision;
+        if (!changed) return;
         if (atBottom)
         {
             Callable.From(() => ScrollToBottomWithoutConsumingState(binding.Generation)).CallDeferred();
         }
-        else if (scrollOffset > 0)
+        else if (scrollOffset > 0 || anchor != null)
         {
             long interactionGeneration = _scrollInteractionGeneration;
             TaskHelper.RunSafely(RestoreSavedScrollOffsetAfterLayoutAsync(
                 binding,
                 scrollOffset,
-                interactionGeneration));
+                interactionGeneration, _messageLayoutGeneration, anchor, anchorY));
         }
     }
 
@@ -1347,6 +1380,8 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
             ? BuildLobbyMessageRow(state, message, index)
             : BuildFlatMessageRow(state, message, index);
     }
+
+    internal Action<string> CopyMessageText { get; init; } = DisplayServer.ClipboardSet;
 
     private Control BuildLobbyMessageRow(
         LanConnectChatChannelState state,
@@ -1380,9 +1415,46 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         metadata.AddChild(sender);
 
         Label timestamp = CreateLabel(message.SentAt.ToLocalTime().ToString("HH:mm"), 11, TextMutedColor);
-        metadata.AddChild(timestamp);
-
-        body.AddChild(BuildMessageContent(message));
+        LanConnectRichMessageView content = BuildMessageContent(message);
+        // Let the timestamp share the hit target without adding a line or taking draft focus.
+        Button copy = new()
+        {
+            Name = "CopyMessage", Flat = true, FocusMode = FocusModeEnum.None,
+            MouseDefaultCursorShape = CursorShape.PointingHand,
+            CustomMinimumSize = new Vector2(64, 16),
+            TooltipText = Localize("chat.action.copy"), AccessibilityName = Localize("chat.action.copy")
+        };
+        foreach (string stateName in new[] { "normal", "hover", "pressed", "focus" })
+            copy.AddThemeStyleboxOverride(stateName, new StyleBoxEmpty());
+        metadata.AddChild(copy);
+        timestamp.MouseFilter = MouseFilterEnum.Ignore;
+        timestamp.VerticalAlignment = VerticalAlignment.Center;
+        timestamp.HorizontalAlignment = HorizontalAlignment.Right;
+        copy.AddChild(timestamp);
+        timestamp.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        timestamp.OffsetLeft = 22;
+        Texture2D original = _icons.Get("copy", 14, TextMutedColor);
+        TextureRect glyph = new()
+        {
+            Name = "CopyGlyph", Texture = original, MouseFilter = MouseFilterEnum.Ignore,
+            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, StretchMode = TextureRect.StretchModeEnum.KeepCentered
+        };
+        copy.AddChild(glyph);
+        glyph.SetAnchorsAndOffsetsPreset(LayoutPreset.CenterLeft);
+        glyph.OffsetLeft = 0;
+        glyph.OffsetRight = 16;
+        glyph.OffsetTop = -8;
+        glyph.OffsetBottom = 8;
+        Godot.Timer reset = new() { OneShot = true, WaitTime = 1.5, IgnoreTimeScale = true };
+        copy.AddChild(reset);
+        reset.Timeout += () => glyph.Texture = original;
+        copy.Pressed += () =>
+        {
+            CopyMessageText(content.CopyText);
+            glyph.Texture = _icons.Get("check", 14, LanConnectLobbyThemes.Current.Palette.Success);
+            reset.Start();
+        };
+        body.AddChild(content);
 
         string deliveryText = DeliveryText(message);
         if (!string.IsNullOrEmpty(deliveryText))
@@ -1616,7 +1688,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
 
     private string PlainMessageSeparator() => IsChineseLocale() ? "：" : ": ";
 
-    private Control BuildMessageContent(ServerChatMessageState message)
+    private LanConnectRichMessageView BuildMessageContent(ServerChatMessageState message)
     {
         IReadOnlyList<LanConnectChatSegment> segments = message.Content?.Segments ??
             Array.Empty<LanConnectChatSegment>();
@@ -2228,7 +2300,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         {
             _itemPreview?.Invalidate(LanConnectItemPreviewInvalidation.ContextCleared);
             _renderedRevision = -1;
-            _renderedMessageFingerprint = null;
+            _renderedRows = null;
         }
         return changed;
     }
@@ -2259,7 +2331,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         if (changed)
         {
             _renderedRevision = -1;
-            _renderedMessageFingerprint = null;
+            _renderedRows = null;
         }
         return changed;
     }
@@ -2276,7 +2348,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         _observedLocale = next;
         _operationStatusDirect = string.Empty;
         _renderedRevision = -1;
-        _renderedMessageFingerprint = null;
+        _renderedRows = null;
         if (changed)
         {
             _itemPreview?.Invalidate(LanConnectItemPreviewInvalidation.ContextCleared);
@@ -2415,10 +2487,11 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
     private async Task RestoreSavedScrollOffsetAfterLayoutAsync(
         ChatBinding binding,
         double offset,
-        long interactionGeneration)
+        long interactionGeneration, long layoutGeneration, Control? anchor, float anchorY)
     {
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         if (!CanTouchControls(binding) ||
+            _messageLayoutGeneration != layoutGeneration ||
             _scrollInteractionGeneration != interactionGeneration ||
             binding.State.IsAtBottom ||
             binding.State.ScrollOffset != offset ||
@@ -2428,8 +2501,11 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         }
 
         _suppressScrollChange = true;
+        if (anchor != null && GodotObject.IsInstanceValid(anchor) && anchor.GetParent() == _messagesList)
+            offset += anchor.Position.Y - anchorY;
         bar.Value = offset;
         _suppressScrollChange = false;
+        binding.State.SetScrollState(bar.Value, IsNearBottom(bar));
     }
 
     private void UpdateAvailability()
@@ -2767,16 +2843,15 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         _ => Localize("chat.copy.entity")
     };
 
-    private string BuildMessageFingerprint(
+    private List<string> BuildRowFingerprints(
         LanConnectChatChannelState state,
         IReadOnlyList<ServerChatMessageState> messages)
     {
+        List<string> rows = new(messages.Count);
         StringBuilder builder = new();
-        AppendFingerprint(builder, _resolverContext.Locale);
-        AppendFingerprint(builder, _resolverContext.ModFingerprint);
-        AppendFingerprint(builder, _combatRenderContext?.StableFingerprint);
         for (int index = 0; index < messages.Count; index++)
         {
+            builder.Clear();
             ServerChatMessageState message = messages[index];
             AppendFingerprint(builder, message.MessageId);
             AppendFingerprint(builder, message.ClientMessageId);
@@ -2792,11 +2867,16 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
                 .Append('|').Append(message.DisconnectedAfterUnknown)
                 .Append('|').Append(message.Sequence)
                 .Append('|').Append(message.SentAt.UtcTicks);
-            string stableKey = RetryStableKey(message, index);
-            builder.Append('|').Append(_retryInFlight.Contains(
-                new RetryOperationKey(state, state.ContextGeneration, stableKey)));
+            if (message.Delivery is ServerChatDeliveryState.Failed or ServerChatDeliveryState.DeliveryUnknown)
+            {
+                string stableKey = RetryStableKey(message, index);
+                AppendFingerprint(builder, stableKey);
+                builder.Append('|').Append(_retryInFlight.Contains(
+                    new RetryOperationKey(state, state.ContextGeneration, stableKey)));
+            }
+            rows.Add(builder.ToString());
         }
-        return builder.ToString();
+        return rows;
     }
 
     private static void AppendFingerprint(StringBuilder builder, string? value)

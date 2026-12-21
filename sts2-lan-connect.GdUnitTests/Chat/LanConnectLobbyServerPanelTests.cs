@@ -12,6 +12,292 @@ public sealed class LanConnectLobbyServerPanelTests
     private const string BundledDefaultServer = "https://bundled-default.example";
 
     [TestCase]
+    public void Android_font_cache_does_not_change_the_game_font()
+    {
+        var original = new SystemFont { Oversampling = 1f };
+        var source = new FontVariation { BaseFont = original, Fallbacks = [original] };
+        var scaled = (FontVariation)LanConnectLobbyFonts.ForScaledLobby(source);
+        AssertThat(((SystemFont)scaled.BaseFont).Oversampling).IsEqual(2f);
+        AssertThat(((SystemFont)scaled.Fallbacks[0]).Oversampling).IsEqual(2f);
+        AssertThat(original.Oversampling).IsEqual(1f);
+    }
+
+    [TestCase]
+    public async Task Android_lobby_scale_defaults_to_150_and_resizes_only_lobby_content()
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(2400, 1080), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        Control Find(string name) => (Control)overlay.FindChild(name, true, false);
+        var root = Find("LobbyScaleRoot");
+        AssertThat(root.Scale.X).IsEqual(1f);
+        overlay.SetAndroidLayoutForTests(true);
+        overlay.ApplyRoomSnapshot(Enumerable.Range(1, 16).Select(Sample).ToArray(), true);
+        async Task Settle()
+        {
+            for (int i = 0; i < 6; i++) await fixture.Runner.AwaitIdleFrame();
+        }
+        await Settle();
+        AssertThat(root.Scale.X).IsEqual(1.5f);
+        AssertThat(overlay.TestState.SidebarRect.Size.X / 2400f).IsBetween(0.22f, 0.25f);
+        AssertThat(overlay.FindChildren("RoomCard_*", "", true, false).Count).IsBetween(5, 6);
+        AssertThat(Find("OpenSettings").GetGlobalRect().Size.Y).IsGreaterEqual(66f);
+        Find("OpenSettings").EmitSignal(Button.SignalName.Pressed);
+        foreach (int percent in new[] { 100, 125, 150, 175, 200, 0 })
+        {
+            Find($"LobbyScale{percent}").EmitSignal(Button.SignalName.Pressed);
+            await Settle();
+            AssertThat(root.Scale.X).IsEqual(percent == 0 ? 1.5f : percent / 100f);
+            AssertThat(overlay.Scale.X).IsEqual(1f);
+            var state = overlay.TestState;
+            AssertThat(state.RoomStageRect.End.X).IsLess(state.RoomDetailRect.Position.X);
+            AssertThat(state.RoomDetailRect.End.X).IsLess(state.ServerChatRect.Position.X);
+            AssertThat(state.ServerChatRect.Position.Y).IsEqualApprox(state.RoomStageRect.Position.Y, 1f);
+            AssertThat(state.ServerChatRect.End.Y).IsEqualApprox(state.RoomStageRect.End.Y, 2f);
+            AssertThat(state.ServerChatRect.End.X).IsLessEqual(2400f);
+            AssertThat(Find("RoomActions").GetGlobalRect().End.Y).IsLess(state.RoomDetailRect.End.Y);
+            AssertThat(state.ServerChatPanelState.DraftRect.End.Y).IsLessEqual(1080f);
+            AssertThat(Find("SettingsDialog").GetGlobalRect().End.X).IsEqualApprox(2400f, 2f);
+            AssertThat(Find("CloseSettings").GetGlobalRect().End.Y).IsLess(1080f);
+            AssertThat(Find("OpenSettings").GetGlobalRect().End.X).IsLess(2400f);
+            AssertThat(Find("RoomListFrame").GetGlobalRect().End.Y).IsLessEqual(1080f);
+        }
+        Find("CloseSettings").EmitSignal(Button.SignalName.Pressed);
+        await Settle();
+    }
+
+    [TestCase(1666, 1042)]
+    [TestCase(1280, 820)]
+    [TestCase(844, 390)]
+    public async Task Action_columns_and_room_list_align(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        Control Find(string name) => (Control)overlay.FindChild(name, true, false);
+        overlay.ApplyRoomSnapshot([Sample(1)], true);
+        overlay.ApplyRoomSnapshot(Enumerable.Range(1, 13).Select(Sample).ToArray(), false);
+        for (int i = 0; i < 5; i++) await fixture.Runner.AwaitIdleFrame();
+        AssertThat(Find("RoomFilterBar").Size.Y).IsLessEqual(58f);
+        var list = Find("RoomListFrame").GetGlobalRect();
+        var state = overlay.TestState;
+        float bottom = state.CompactSidebarScrollVisible ? state.CompactSidebarViewportRect.End.Y : state.ServerChatRect.End.Y;
+        AssertThat(list.End.Y).IsEqualApprox(bottom, 1f);
+        AssertThat(bottom).IsLessEqual(height);
+        foreach (var (button, status) in new[] { ("CreateRoom", "CreateStatus"), ("JoinRoom", "JoinStatus"), ("RefreshRooms", "SyncStatus") })
+        {
+            var rect = Find(button).GetGlobalRect();
+            var label = (Label)Find(button).FindChild("ButtonLabel", true, false);
+            AssertThat(rect.GetCenter().X).IsEqualApprox(Find(status).GetGlobalRect().GetCenter().X, 1f);
+            AssertThat(rect.Position.Y).IsEqual(Find("RoomActions").GetGlobalRect().Position.Y);
+            AssertThat(label.GetGlobalRect().End.X).IsLessEqual(rect.End.X);
+            AssertThat(rect.End.X).IsLessEqual(width);
+        }
+    }
+
+    [TestCase(1666, 1042)]
+    [TestCase(844, 390)]
+    public async Task Short_banners_keep_multiline_announcements_on_one_line(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        var header = (Control)overlay.FindChild("LobbyHeader", true, false);
+        var carousel = (LobbyAnnouncementCarousel)overlay.FindChild("LobbyAnnouncements", true, false);
+        var before = overlay.TestState.RoomStageRect;
+        carousel.SetAnnouncements([new LobbyAnnouncementItem
+        {
+            Title = "提示", Body = "正文\n" + new string('长', 160), DateLabel = "2026.12.10", Enabled = true
+        }]);
+        for (int i = 0; i < 4; i++) await fixture.Runner.AwaitIdleFrame();
+        var line = (Label)carousel.FindChild("AnnouncementLine", true, false);
+        AssertThat(line.Text.Contains("正文")).IsTrue();
+        AssertThat(line.GetLineCount()).IsEqual(1);
+        AssertThat(header.Size.Y).IsLessEqual(64f);
+        AssertThat(carousel.Size.Y).IsLessEqual(48f);
+        AssertThat(carousel.GetChild<Control>(0).Size.Y).IsLessEqual(carousel.Size.Y);
+        AssertThat(header.GetGlobalRect().End.Y).IsLess(carousel.GetGlobalRect().Position.Y);
+        AssertThat(carousel.GetGlobalRect().End.Y).IsLess(before.Position.Y);
+        AssertThat(overlay.TestState.RoomStageRect).IsEqual(before);
+        AssertThat(overlay.FindChild("OpenSettings", true, false) is Button gear && gear.GetGlobalRect().End.X < width).IsTrue();
+    }
+
+    [TestCase(1666, 1042)]
+    [TestCase(844, 390)]
+    public async Task Filters_combine_modes_and_game_versions_and_reset(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        string[] modes = ["standard", "blitz", "dread", "custom", "daily"];
+        var rooms = Enumerable.Range(1, 5).Select(Sample).ToArray();
+        for (int i = 0; i < modes.Length; i++) rooms[i].GameMode = modes[i];
+        rooms[1].Version = "0.115.0";
+        rooms[2].Version = "v0.114.0";
+        rooms[3].Version = "v0.115.0-preview";
+        rooms[4].Version = "v0.99.0";
+        overlay.ApplyRoomSnapshot(rooms, true);
+        void Click(string name) => overlay.FindChild(name, true, false).EmitSignal(Button.SignalName.Pressed);
+        Click("OpenRoomFilters");
+        for (int i = 0; i < 5; i++) await fixture.Runner.AwaitIdleFrame();
+        var count = (Label)overlay.FindChild("MatchCount", true, false);
+        var versions = overlay.FindChild("GameVersions", true, false);
+        Button VersionChip(string text) => versions.GetChildren().OfType<Button>().Single(b => b.Text == text);
+        void Pick(string version) => VersionChip(version).EmitSignal(Button.SignalName.Pressed);
+        AssertThat(versions.GetChildCount()).IsEqual(5);
+        AssertThat(count.Text).IsEqual("匹配 5 / 5");
+        AssertThat(count.GetGlobalRect().Position.Y).IsGreaterEqual(0f);
+        AssertThat(overlay.FindChild("CloseFilters", true, false) is Button).IsTrue();
+        foreach (string mode in modes)
+        {
+            Click("Mode_" + mode);
+            AssertThat(count.Text).IsEqual("匹配 1 / 5");
+            AssertThat(overlay.FindChildren("RoomCard_*", "", true, false).Count).IsEqual(1);
+            Click("Mode_" + mode);
+        }
+        Click("Mode_blitz");
+        Click("Mode_dread");
+        AssertThat(count.Text).IsEqual("匹配 2 / 5");
+        Pick("v0.115.0");
+        AssertThat(count.Text).IsEqual("匹配 1 / 5");
+        Pick("v0.114.0");
+        AssertThat(count.Text).IsEqual("匹配 2 / 5");
+        Click("Mode_");
+        AssertThat(count.Text).IsEqual("匹配 3 / 5");
+        overlay.ApplyRoomSnapshot(rooms.Where(r => r.GameMode != "dread").ToArray(), false);
+        await fixture.Runner.AwaitIdleFrame();
+        AssertThat(VersionChip("v0.114.0").IsVisibleInTree()).IsTrue();
+        AssertThat(count.Text).IsEqual("匹配 2 / 4");
+        Click("ResetFilters");
+        AssertThat(count.Text).IsEqual("匹配 4 / 4");
+        AssertThat(versions.GetChildCount()).IsEqual(4);
+        Click("CloseFilters");
+        await fixture.Runner.AwaitIdleFrame();
+        await fixture.Runner.AwaitIdleFrame();
+    }
+
+    private static LobbyRoomSummary Sample(int id) => new()
+    {
+        RoomId = $"r{id}", RoomName = $"房间名称很长很长的房间 {id}", HostPlayerName = "玩家ABCDEFGHIJK",
+        Status = "open", RequiresPassword = true, MaxPlayers = 8, CurrentPlayers = 2,
+        Version = "v0.115.0", ModVersion = "0.6.4",
+        SavedRun = new LobbySavedRunInfo { Slots = [new LobbySavedRunSlot { IsConnected = id % 2 == 0 }] }
+    };
+
+    [TestCase(1920, 1080)]
+    [TestCase(1666, 1042)]
+    [TestCase(1280, 720)]
+    [TestCase(960, 540)]
+    [TestCase(844, 390)]
+    public async Task Room_pages_fit_and_continue_without_skipping(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        overlay.ApplyRoomSnapshot(Enumerable.Range(1, 24).Select(Sample).ToArray(), true);
+        int seen = 0;
+        for (int page = 0; page < 2; page++)
+        {
+            for (int i = 0; i < 4; i++) await fixture.Runner.AwaitIdleFrame();
+            var bounds = ((Control)overlay.FindChild("RoomListBounds", true, false)).GetGlobalRect();
+            var cards = overlay.FindChildren("RoomCard_*", "", true, false).OfType<Control>().ToArray();
+            AssertThat(cards.Length).IsGreater(0);
+            AssertThat(cards[0].FindChildren("*", "Label", true, false).OfType<Label>().First(l => l.Text.StartsWith("房间名称")).Size.X).IsGreater(38f);
+            if (height == 540) AssertThat(cards.Length).IsGreaterEqual(3);
+            if (height == 720) AssertThat(cards.Length).IsGreaterEqual(5);
+            if (height >= 1042) AssertThat(cards.Length).IsGreaterEqual(8);
+            foreach (Control card in cards)
+            {
+                AssertThat(card.GetMeta("room_id").AsString()).IsEqual($"r{++seen}");
+                AssertThat(card.GetGlobalRect().End.Y).IsLessEqual(Math.Min(bounds.End.Y, height) + 1f);
+                AssertThat(card.GetGlobalRect().End.X).IsLessEqual(bounds.End.X + 1f);
+                var labels = card.FindChildren("*", "Label", true, false).OfType<Label>().Select(l => l.Text).ToArray();
+                AssertThat(labels.Contains("需要密码")).IsTrue();
+                AssertThat(labels.Contains(seen % 2 == 0 ? "续局 · 暂无空位" : "续局 · 可接管 1")).IsTrue();
+            }
+            if (page == 0) overlay.FindChild("NextRooms", true, false).EmitSignal(Button.SignalName.Pressed);
+        }
+    }
+
+    [TestCase(1666, 1042)]
+    [TestCase(960, 540)]
+    public async Task Room_columns_align_across_versions_and_optional_slots(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        var rooms = new[] { Sample(1), Sample(2), Sample(3) };
+        rooms[0].SavedRun = null;
+        rooms[0].HostPlayerName = "i";
+        rooms[1].Version = "v0.107.1";
+        rooms[1].MaxPlayers = 12;
+        rooms[2].ModVersion = "0.6.5-alpha.2";
+        overlay.ApplyRoomSnapshot(rooms, true);
+        for (int i = 0; i < 5; i++) await fixture.Runner.AwaitIdleFrame();
+        var rows = overlay.FindChildren("RoomMeta", "", true, false).OfType<Control>().ToArray();
+        AssertThat(rows.Length).IsEqual(3);
+        foreach (string name in new[] { "Host", "Game", "Mod", "Protocol", "Players", "Resume" })
+        {
+            var positions = rows.Select(row => row.GetNode<Control>(name).GetGlobalRect().Position.X).ToArray();
+            AssertThat(positions.Max() - positions.Min()).IsLessEqual(1f);
+        }
+        foreach (Control row in rows)
+        {
+            var resume = row.GetNode<Label>("Resume");
+            var players = row.GetNode<Control>("Players");
+            AssertThat(resume.HorizontalAlignment == HorizontalAlignment.Right).IsTrue();
+            AssertThat(resume.GetGlobalRect().End.X).IsLess(players.GetGlobalRect().Position.X);
+            AssertThat(players.GetGlobalRect().End.X).IsEqualApprox(row.GetGlobalRect().End.X, 1f);
+            AssertThat(players.GetChild<Label>(1).HorizontalAlignment == HorizontalAlignment.Right).IsTrue();
+        }
+        if (width > 1000)
+        {
+            Label mod = rows[2].GetNode<Label>("Mod");
+            float measured = mod.GetThemeFont("font").GetStringSize(mod.Text, HorizontalAlignment.Left,
+                -1, mod.GetThemeFontSize("font_size")).X;
+            AssertThat(mod.Size.X).IsGreaterEqual(measured);
+        }
+    }
+
+    [TestCase]
+    public async Task Room_refresh_preserves_selection_and_fills_vacancies_until_manual_refresh()
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(1920, 1080), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        string Order() => string.Join(",", overlay.FindChildren("RoomCard_*", "", true, false)
+            .Select(c => c.GetMeta("room_id").AsString()));
+        void Refresh(bool manual, params int[] ids) => overlay.ApplyRoomSnapshot(ids.Select(Sample).ToArray(), manual);
+        var caption = (Label)overlay.FindChild("RefreshRooms", true, false).FindChild("ButtonLabel", true, false);
+        Refresh(true, 1, 2, 3);
+        overlay.ClickRoomCardForTests("r3");
+        Refresh(false, 4, 3, 2, 1);
+        AssertThat(Order()).IsEqual("r1,r2,r3,r4");
+        Refresh(false, 5, 4, 3, 1);
+        AssertThat(Order()).IsEqual("r1,r5,r3,r4");
+        AssertThat(caption.Text.Contains("+2")).IsTrue();
+        AssertThat(overlay.RoomCardShowsSelectBadgeForTests("r3")).IsTrue();
+        Refresh(true, 5, 4, 3, 1);
+        AssertThat(Order()).IsEqual("r5,r4,r3,r1");
+        AssertThat(caption.Text.Contains("+")).IsFalse();
+        await fixture.Runner.AwaitIdleFrame();
+        await fixture.Runner.AwaitIdleFrame();
+    }
+
+    [TestCase(1920, 1080)]
+    [TestCase(960, 540)]
+    public async Task Settings_overlay_preserves_lobby_geometry(int width, int height)
+    {
+        using LobbyOverlayFixture fixture = await LobbyOverlayFixture.Create(
+            new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        var before = overlay.TestState;
+        foreach (string button in new[] { "OpenSettings", "ToggleNetworkSettings", "CloseSettings" })
+        {
+            overlay.FindChild(button, true, false)!.EmitSignal(Button.SignalName.Pressed);
+            await fixture.Runner.AwaitIdleFrame();
+            await fixture.Runner.AwaitIdleFrame();
+            AssertThat(overlay.AnyDialogVisibleForTests).IsEqual(button != "CloseSettings");
+            AssertThat(overlay.TestState.RoomStageRect).IsEqual(before.RoomStageRect);
+            AssertThat(overlay.TestState.RoomDetailRect).IsEqual(before.RoomDetailRect);
+            AssertThat(overlay.TestState.ServerChatRect).IsEqual(before.ServerChatRect);
+        }
+    }
+
+    [TestCase]
     public async Task Desktop_sidebar_is_room_details_above_fixed_server_chat()
     {
         using LobbyOverlayFixture fixture = await LobbyOverlayFixture.Create(

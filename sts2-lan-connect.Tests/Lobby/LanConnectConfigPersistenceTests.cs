@@ -10,6 +10,15 @@ public sealed class LanConnectConfigPersistenceTests : IDisposable
         Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public void Lobby_scale_round_trips_and_defaults_to_auto()
+    {
+        string path = Path.Combine(_directory, "config.json");
+        Assert.Equal(0, new LanConnectConfigData().LobbyScalePercent);
+        LanConnectConfigPersistence.Save(path, new LanConnectConfigData { LobbyScalePercent = 175 });
+        Assert.Equal(175, LanConnectConfigPersistence.Load(path).LobbyScalePercent);
+    }
+
+    [Fact]
     public void Save_keeps_previous_valid_config_as_backup()
     {
         string path = Path.Combine(_directory, "config.json");

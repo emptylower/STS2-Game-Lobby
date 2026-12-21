@@ -83,6 +83,59 @@ public sealed class LanConnectFlatMessageRowTests
     }
 
     [TestCase]
+    public async Task Appending_a_lobby_message_preserves_the_first_row()
+    {
+        LanConnectChatChannelState state = EnabledState();
+        state.AppendConfirmedForTests("lobby-guard", "Toadpole", "hello there", 1, false);
+        LanConnectBasicChatPanel panel = AutoFree(new LanConnectBasicChatPanel(
+            LanConnectChatUiComposition.Icons,
+            ResolveItem)
+        {
+            ChatVisualStyle = LanConnectChatVisualStyle.LobbySidebar
+        })!;
+        using ISceneRunner runner = ISceneRunner.Load(panel, autoFree: true);
+        panel.BindStructured(state, (_, _) => Task.CompletedTask, _ => Task.CompletedTask);
+        await runner.AwaitIdleFrame();
+
+        ulong original = FindNode<Control>(panel, "ChatMessageRow0").GetInstanceId();
+        state.AppendConfirmedForTests("lobby-second", "Toadpole", "second", 2, false);
+        await runner.AwaitIdleFrame();
+        await runner.AwaitIdleFrame();
+
+        AssertThat(FindNode<Control>(panel, "ChatMessageRow1")).IsNotNull();
+        AssertThat(FindNode<Control>(panel, "ChatMessageRow0").GetInstanceId() == original).IsTrue();
+    }
+
+    [TestCase]
+    public async Task Lobby_copy_uses_body_only_and_keeps_message_size()
+    {
+        string copied = string.Empty;
+        var state = EnabledState();
+        state.AppendConfirmedForTests("copy-1", "Player", "正文 only", 1, false);
+        var panel = AutoFree(new LanConnectBasicChatPanel(LanConnectChatUiComposition.Icons, ResolveItem)
+        {
+            ChatVisualStyle = LanConnectChatVisualStyle.LobbySidebar,
+            CopyMessageText = text => copied = text
+        })!;
+        using ISceneRunner runner = ISceneRunner.Load(panel, autoFree: true);
+        panel.BindStructured(state, (_, _) => Task.CompletedTask, _ => Task.CompletedTask);
+        await runner.AwaitIdleFrame();
+        await runner.AwaitIdleFrame();
+        Control row = FindNode<Control>(panel, "ChatMessageRow0");
+        Button copy = FindNode<Button>(row, "CopyMessage");
+        TextureRect icon = FindNode<TextureRect>(copy, "CopyGlyph");
+        Texture2D original = icon.Texture;
+        Vector2 size = row.Size;
+        copy.EmitSignal(BaseButton.SignalName.Pressed);
+        await runner.AwaitIdleFrame();
+        AssertThat(copied).IsEqual("正文 only");
+        AssertThat(icon.Texture != original).IsTrue();
+        AssertThat(row.Size.IsEqualApprox(size)).IsTrue();
+        copy.GetChildren().OfType<Godot.Timer>().Single().EmitSignal(Godot.Timer.SignalName.Timeout);
+        AssertThat(icon.Texture == original).IsTrue();
+    }
+
+    [TestCase]
     public async Task Lobby_sidebar_style_keeps_its_bubble_and_timestamp_unchanged()
     {
         LanConnectChatChannelState state = EnabledState();

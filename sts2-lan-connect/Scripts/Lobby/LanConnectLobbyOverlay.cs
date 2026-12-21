@@ -49,12 +49,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private const float RoomListWheelStep = 120f;
     private const float RoomListTouchDragThreshold = 12f;
     private const string RefreshFailureSwitchHint = "! 可能服务器拥堵，建议切换服务器";
-    private const int FilterPublicId = 100;
-    private const int FilterLockedId = 101;
-    private const int FilterJoinableId = 102;
-    private const int FilterModeStandardId = 200;
-    private const int FilterModeDailyId = 201;
-    private const int FilterModeCustomId = 202;
     private const int CreateProtocolCompatId = 300;
     private const int CreateProtocolTailId = 301;
     private const double JoinCancelRevealDelaySeconds = 3d;
@@ -106,6 +100,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private Control? _loadingOverlay;
     private MarginContainer? _frameMargin;
     private Control? _headerContentHost;
+    private bool _stackHeader;
     private HBoxContainer? _headerBrandRow;
     private Control? _mainContentHost;
     private HBoxContainer? _headerToolbar;
@@ -128,8 +123,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private Label? _selectedRoomProtocolLabel;
     private Label? _selectedRoomAccessLabel;
     private LobbyAnnouncementCarousel? _announcementCarousel;
-    private HSeparator? _settingsSeparator;
-    private VBoxContainer? _settingsSection;
+    private Control? _settingsSection;
     private Label? _networkSummaryLabel;
     private LineEdit? _displayNameInput;
     private readonly Dictionary<LineEdit, Action> _lengthCounterUpdaters = new();
@@ -154,7 +148,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private HBoxContainer? _roomPagerRow;
     private ScrollContainer? _roomListScroll;
     private VBoxContainer? _roomListContainer;
-    private Label? _roomHintLabel;
     private LineEdit? _roomSearchInput;
     private Button? _roomFilterMenuButton;
     private Button? _clearRoomSearchButton;
@@ -162,17 +155,26 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private Button? _filterPublicButton;
     private Button? _filterLockedButton;
     private Button? _filterJoinableButton;
-    private Button? _filterStandardButton;
-    private Button? _filterDailyButton;
-    private Button? _filterCustomButton;
+    private static readonly (string Key, string Label)[] FilterModes =
+    [
+        ("standard", "标准"), ("blitz", "极速"), ("dread", "恐惧"), ("custom", "自定义"), ("daily", "每日挑战")
+    ];
+    private readonly HashSet<string> _selectedModes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _selectedVersions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Button> _modeButtons = new();
+    private readonly Dictionary<string, Button> _versionButtons = new(StringComparer.OrdinalIgnoreCase);
+    private HFlowContainer? _versionRow;
+    private Label? _matchCount;
     private Label? _actionAvailabilityLabel;
-    private Label? _actionCreateStatusValue;
-    private ColorRect? _actionCreateStatusDot;
-    private Label? _actionJoinStatusValue;
-    private ColorRect? _actionJoinStatusDot;
-    private Label? _actionSyncStatusValue;
-    private ColorRect? _actionSyncStatusDot;
-    private HBoxContainer? _actionSyncStatusRow;
+    private GlyphIcon? _createStatus;
+    private GlyphIcon? _joinStatus;
+    private GlyphIcon? _syncStatus;
+    private bool _hasSyncedRooms;
+    private int _roomsPerPage = LanConnectConstants.LobbyRoomsPerPage;
+    private readonly HashSet<string> _newRoomIds = new(StringComparer.Ordinal);
+    private Label? _refreshCaption;
+    private const int RoomGap = 6;
+    private const int RoomHeight = 80;
     private Button? _refreshButton;
     private Button? _createButton;
     private Button? _joinButton;
@@ -254,9 +256,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private bool _joinableOnlyFilter;
     private bool _showPublicRooms = true;
     private bool _showLockedRooms = true;
-    private bool _showStandardMode = true;
-    private bool _showDailyMode = true;
-    private bool _showCustomMode = true;
     private bool _progressDialogAllowCancel;
     private double _healthPulseTime;
     private Color _healthIndicatorDotColor = SuccessColor;
@@ -282,12 +281,21 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private long _serverChatPresentationRevision = -1;
     private bool _testMode;
     private float? _uiScaleOverride;
+    private Control? _scaleRoot;
+    private Label? _scaleLabel;
+    private readonly Dictionary<int, Button> _scaleButtons = new();
+    private bool _androidLayout;
+    private bool _threeColumns;
+    private ScrollContainer? _detailsScroll;
+    private int _scaleChoice;
+    private float _sidebarFraction = 0.25f;
+    private static readonly int[] ScaleChoices = [0, 100, 125, 150, 175, 200];
     private LanConnectLanHostModeAvailability? _testCreateGameModeAvailability;
     private Action<string, string>? _testCreateGameModePopup;
 
     internal LanConnectLobbyOverlayTestState TestState => new(
         RectForTests(_roomStagePanel),
-        RectForTests(_layoutMode == LobbyLayoutMode.Compact ? _compactSidebarScroll : _sidebarContainer),
+        RectForTests(_compactSidebarScroll ?? (Control?)_sidebarContainer),
         RectForTests(_roomDetailPanel),
         RectForTests(_serverChatFrame),
         RectForTests(_compactSidebarScroll),
@@ -726,7 +734,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         Control? card = _roomListContainer?.GetChildren().OfType<Control>()
             .FirstOrDefault(c => c.HasMeta("room_id") && c.GetMeta("room_id").AsString() == roomId);
         return card != null && card.FindChildren("*", "Label", recursive: true, owned: false)
-            .OfType<Label>().Any(l => l.Text == UiText("SELECT"));
+            .OfType<Label>().Any(l => l.IsVisibleInTree() && l.Text == UiText("SELECT"));
     }
 
     internal void OpenThemeMenuForTests()
@@ -965,6 +973,12 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             return true;
         }
 
+        if (_settingsSection?.Visible == true)
+        {
+            ToggleSettingsVisibility();
+            return true;
+        }
+
         return false;
     }
 
@@ -1056,6 +1070,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         {
             PersistSettings();
         }
+        if (_settingsSection != null) _settingsSection.Visible = false;
         Visible = false;
         RefreshServerChatPresentation(force: true, publishStateVisibility: publishChatVisibility);
         ResetRoomListTouchTracking();
@@ -1094,7 +1109,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private void BuildUi()
     {
-        LanConnectLobbyFonts.Apply(this, _submenu?.GetThemeFont("font", "Label"));
+        _androidLayout = OperatingSystem.IsAndroid() || OS.GetName() == "Android";
+        LanConnectLobbyFonts.Apply(this, _submenu?.GetThemeFont("font", "Label"), _androidLayout);
         Name = LanConnectConstants.LobbyOverlayName;
         Visible = false;
         ProcessMode = ProcessModeEnum.Always;
@@ -1107,39 +1123,38 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         backdrop.SetAnchorsPreset(LayoutPreset.FullRect);
         AddChild(backdrop);
 
+        int savedScale = _testMode ? 0 : LanConnectConfig.LobbyScalePercent;
+        _scaleChoice = ScaleChoices.Contains(savedScale) ? savedScale : 0;
+        _scaleRoot = new Control { Name = "LobbyScaleRoot", MouseFilter = MouseFilterEnum.Ignore };
+        AddChild(_scaleRoot);
+
         _frameMargin = new MarginContainer();
         _frameMargin.SetAnchorsPreset(LayoutPreset.FullRect);
-        AddChild(_frameMargin);
+        _scaleRoot.AddChild(_frameMargin);
 
         VBoxContainer root = new()
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill
         };
-        root.AddThemeConstantOverride("separation", 16);
+        root.AddThemeConstantOverride("separation", 8);
         _frameMargin.AddChild(root);
 
         root.AddChild(BuildHeaderRow());
-        _settingsSeparator = new HSeparator
-        {
-            Visible = false
-        };
-        root.AddChild(_settingsSeparator);
-        _settingsSection = BuildSettingsSection();
-        _settingsSection.Visible = false;
-        root.AddChild(_settingsSection);
         root.AddChild(BuildAnnouncementSection());
         root.AddChild(BuildMainContent());
         ApplyPassiveMouseFilterRecursive(root);
 
-        AddChild(BuildCreateDialog());
-        AddChild(BuildCreateGuardDialog());
-        AddChild(BuildJoinPasswordDialog());
-        AddChild(BuildProgressDialog());
-        AddChild(BuildResumeSlotDialog());
-        AddChild(BuildFilterDialog());
-        AddChild(BuildInviteConfirmDialog());
-        AddChild(BuildThemeMenu());
+        _settingsSection = BuildSettingsSection();
+        _scaleRoot.AddChild(_settingsSection);
+        _scaleRoot.AddChild(BuildCreateDialog());
+        _scaleRoot.AddChild(BuildCreateGuardDialog());
+        _scaleRoot.AddChild(BuildJoinPasswordDialog());
+        _scaleRoot.AddChild(BuildProgressDialog());
+        _scaleRoot.AddChild(BuildResumeSlotDialog());
+        _scaleRoot.AddChild(BuildFilterDialog());
+        _scaleRoot.AddChild(BuildInviteConfirmDialog());
+        _scaleRoot.AddChild(BuildThemeMenu());
         ApplyResponsiveLayout();
     }
 
@@ -1152,7 +1167,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         section.AddThemeConstantOverride("separation", 10);
 
         // Wrap entire header in a pixel-border panel
-        PanelContainer headerFrame = CreatePixelBorderPanel(background: CardColor, padding: 16);
+        PanelContainer headerFrame = CreatePixelBorderPanel(background: CardColor, padding: 7);
+        headerFrame.Name = "LobbyHeader";
         headerFrame.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         section.AddChild(headerFrame);
 
@@ -1199,19 +1215,21 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             CustomMinimumSize = new Vector2(28f, 28f)
         });
 
-        VBoxContainer titleGroup = new()
+        HBoxContainer titleGroup = new()
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill
         };
-        titleGroup.AddThemeConstantOverride("separation", 3);
+        titleGroup.AddThemeConstantOverride("separation", 12);
         _headerBrandRow.AddChild(titleGroup);
 
         _headerTitleLabel = CreateTitleLabel("SLAY THE SPIRE 2", 26);
+        _headerTitleLabel.SizeFlagsVertical = SizeFlags.ShrinkCenter;
         titleGroup.AddChild(_headerTitleLabel);
 
         _headerSubtitleLabel = CreateBodyLabel("[ MOD LOBBY ]");
         _headerSubtitleLabel.AddThemeFontSizeOverride("font_size", 14);
         _headerSubtitleLabel.AddThemeColorOverride("font_color", TextMutedColor);
+        _headerSubtitleLabel.SizeFlagsVertical = SizeFlags.ShrinkCenter;
         titleGroup.AddChild(_headerSubtitleLabel);
 
         _headerToolbar = new HBoxContainer()
@@ -1260,6 +1278,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _headerToolbar.AddChild(_themeButton);
 
         _settingsButton = CreateToolbarIconButton("展开或收起设置", ToggleSettingsVisibility, GlyphIconKind.Gear);
+        _settingsButton.Name = "OpenSettings";
         _headerToolbar.AddChild(_settingsButton);
 
         _closeButton = CreateDestructiveToolbarIconButton("返回上一级菜单", HideOverlay, GlyphIconKind.XClose);
@@ -1280,26 +1299,35 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     {
         _announcementCarousel = new LobbyAnnouncementCarousel
         {
+            Name = "LobbyAnnouncements",
             AutoAdvanceSeconds = 6d,
         };
         return _announcementCarousel;
     }
 
-    private VBoxContainer BuildSettingsSection()
+    private Control BuildSettingsSection()
     {
-        VBoxContainer section = new()
+        Control section = CreateDialogShell(out VBoxContainer body, spacious: true, settings: true);
+        section.Name = "SettingsDialog";
+
+        _scaleLabel = CreateBodyLabel("大厅缩放");
+        body.AddChild(_scaleLabel);
+        HFlowContainer choices = new();
+        choices.AddThemeConstantOverride("h_separation", 8);
+        choices.AddThemeConstantOverride("v_separation", 6);
+        body.AddChild(choices);
+        foreach (int percent in ScaleChoices)
         {
-            SizeFlagsHorizontal = SizeFlags.ExpandFill
-        };
-
-        PanelContainer card = CreatePixelBorderPanel(background: CardColor, padding: 22);
-        section.AddChild(card);
-
-        VBoxContainer body = new();
-        body.AddThemeConstantOverride("separation", 14);
-        card.AddChild(body);
-
-        body.AddChild(CreateSectionLabel("玩家与网络"));
+            var chip = CreateFilterToggleButton(percent == 0 ? "自动" : $"{percent}%", () =>
+            {
+                _scaleChoice = percent;
+                ApplyResponsiveLayout();
+                if (!_testMode) LanConnectConfig.LobbyScalePercent = percent;
+            });
+            chip.Name = $"LobbyScale{percent}";
+            _scaleButtons.Add(percent, chip);
+            choices.AddChild(chip);
+        }
 
         Label intro = CreateBodyLabel("普通玩家默认走内置大厅服务。开发网络设置保留 HTTP 覆盖与建房令牌，默认不会在界面里明文回显。\n服务器地址只会在显式应用后切换。 ");
         intro.AutowrapMode = TextServer.AutowrapMode.WordSmart;
@@ -1313,6 +1341,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         body.AddChild(_networkSummaryLabel);
 
         _toggleNetworkSettingsButton = CreateInlineButton("展开开发网络设置", ToggleNetworkSettingsVisibility);
+        _toggleNetworkSettingsButton.Name = "ToggleNetworkSettings";
         body.AddChild(_toggleNetworkSettingsButton);
 
         _networkSettingsContainer = new VBoxContainer
@@ -1397,7 +1426,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill
         };
-        outer.AddThemeConstantOverride("separation", 14);
+        outer.AddThemeConstantOverride("separation", 8);
 
         _roomListSummaryLabel = CreateBodyLabel("大厅当前没有房间。");
         _roomListSummaryLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
@@ -1408,45 +1437,54 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         // Search/filter bar in a pixel-border panel
         outer.AddChild(BuildRoomFilterRow());
 
-        // Room list in a pixel-border panel — no scroll, fixed 5-slot grid
-        PanelContainer listFrame = CreatePixelBorderPanel(background: CardColor, padding: 14);
+        // Measure available height independently of the current cards’ minimum sizes.
+        PanelContainer listFrame = CreatePixelBorderPanel(background: CardColor, padding: 12);
+        listFrame.Name = "RoomListFrame";
         listFrame.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         listFrame.SizeFlagsVertical = SizeFlags.ExpandFill;
         outer.AddChild(listFrame);
 
-        // Use a plain Control so we can position cards with anchors (1/5 each)
+        Control bounds = new() { Name = "RoomListBounds", ClipContents = true };
+        listFrame.AddChild(bounds);
         _roomListContainer = new VBoxContainer
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill
         };
-        _roomListContainer.AddThemeConstantOverride("separation", 8);
-        listFrame.AddChild(_roomListContainer);
+        _roomListContainer.AddThemeConstantOverride("separation", RoomGap);
+        bounds.AddChild(_roomListContainer);
+        _roomListContainer.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        bounds.Resized += () =>
+        {
+            if (bounds.Size.Y <= 0) return;
+            int height = _layoutMode == LobbyLayoutMode.Compact ? 76 : RoomHeight;
+            int capacity = Math.Max(1, (int)((bounds.Size.Y + RoomGap) / (height + RoomGap)));
+            if (capacity == _roomsPerPage) return;
+            _roomsPerPage = capacity;
+            FollowSelectedRoom();
+            RebuildRoomStage();
+            UpdateActionButtons();
+        };
 
         // Keep _roomListScroll as null-safe dummy for any code that still references it
         _roomListScroll = new ScrollContainer { Visible = false };
         outer.AddChild(_roomListScroll);
 
-        _roomHintLabel = CreateBodyLabel("[ DOUBLE-CLICK TO JOIN ]  [ LOCKED ROOMS REQUIRE PASSWORD ]");
-        _roomHintLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-        _roomHintLabel.HorizontalAlignment = HorizontalAlignment.Center;
-        _roomHintLabel.AddThemeColorOverride("font_color", TextMutedColor);
-        _roomHintLabel.AddThemeFontSizeOverride("font_size", 13);
-        outer.AddChild(_roomHintLabel);
         return outer;
     }
 
     private Control BuildRoomFilterRow()
     {
         // All-in-one search + filter + pagination bar inside a pixel-border panel
-        PanelContainer barPanel = CreatePixelBorderPanel(background: CardColor, padding: 14);
+        PanelContainer barPanel = CreatePixelBorderPanel(background: CardColor, padding: 6);
+        barPanel.Name = "RoomFilterBar";
         barPanel.SizeFlagsHorizontal = SizeFlags.ExpandFill;
 
         HBoxContainer container = new()
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill
         };
-        container.AddThemeConstantOverride("separation", 10);
+        container.AddThemeConstantOverride("separation", 8);
         barPanel.AddChild(container);
 
         // Search icon
@@ -1472,11 +1510,12 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         // Filter button — opens a styled dialog instead of a native PopupMenu
         _roomFilterMenuButton = new Button
         {
+            Name = "OpenRoomFilters",
             Text = UiText("筛选"),
-            TooltipText = UiText("打开筛选面板，选择房间类型和游戏模式。"),
-            CustomMinimumSize = new Vector2(96f, 44f)
+            TooltipText = UiText("筛选房间类型、游戏模式和游戏版本。"),
+            CustomMinimumSize = new Vector2(76f, 44f)
         };
-        ApplyInlineButtonStyle(_roomFilterMenuButton, accent: false);
+        ApplyFilterChipStyle(_roomFilterMenuButton, false);
         _roomFilterMenuButton.Connect(BaseButton.SignalName.Pressed, Callable.From(OpenFilterDialog));
         container.AddChild(_roomFilterMenuButton);
 
@@ -1484,8 +1523,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         Button clearButton = new()
         {
             Text = UiText("清空"),
-            TooltipText = UiText("清空当前搜索关键词"),
-            CustomMinimumSize = new Vector2(76f, 44f)
+            TooltipText = UiText("清空搜索和筛选条件"),
+            CustomMinimumSize = new Vector2(64f, 44f)
         };
         _clearRoomSearchButton = clearButton;
         // Ghost style normally, green bg + white text + press animation on hover/press
@@ -1496,7 +1535,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         clearButton.AddThemeColorOverride("font_color", TextMutedColor);
         clearButton.AddThemeColorOverride("font_hover_color", HoverFgColor);
         clearButton.AddThemeColorOverride("font_pressed_color", HoverFgColor);
-        clearButton.AddThemeFontSizeOverride("font_size", 18);
+        clearButton.AddThemeFontSizeOverride("font_size", 15);
         clearButton.Connect(BaseButton.SignalName.Pressed, Callable.From(ClearRoomFiltersAndSearch));
         container.AddChild(clearButton);
 
@@ -1513,16 +1552,19 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         // Pagination (merged into the same bar)
         _pageSummaryLabel = CreateBodyLabel("PAGE 1/1");
         _pageSummaryLabel.AddThemeColorOverride("font_color", TextMutedColor);
-        _pageSummaryLabel.AddThemeFontSizeOverride("font_size", 16);
+        _pageSummaryLabel.AddThemeFontSizeOverride("font_size", 15);
         _pageSummaryLabel.SizeFlagsVertical = SizeFlags.ShrinkCenter;
         container.AddChild(_pageSummaryLabel);
 
         _pagePreviousButton = CreateInlineButton("<", () => ChangePage(-1));
-        _pagePreviousButton.CustomMinimumSize = new Vector2(40f, 40f);
+        _pagePreviousButton.CustomMinimumSize = new Vector2(44f, 44f);
+        ApplyFilterChipStyle(_pagePreviousButton, false);
         container.AddChild(_pagePreviousButton);
 
         _pageNextButton = CreateInlineButton(">", () => ChangePage(1));
-        _pageNextButton.CustomMinimumSize = new Vector2(40f, 40f);
+        _pageNextButton.Name = "NextRooms";
+        _pageNextButton.CustomMinimumSize = new Vector2(44f, 44f);
+        ApplyFilterChipStyle(_pageNextButton, false);
         container.AddChild(_pageNextButton);
 
         // Pagination now lives directly in this filter bar; there is no detached pager row.
@@ -1623,6 +1665,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         if (_createGuardDialogContainer?.Visible == true) return _createGuardDialogContainer;
         if (_createDialogContainer?.Visible == true) return _createDialogContainer;
         if (_filterDialogContainer?.Visible == true) return _filterDialogContainer;
+        if (_settingsSection?.Visible == true) return _settingsSection;
         return null;
     }
 
@@ -1647,22 +1690,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         AddFocusTarget(targets, _themeButton);
         AddFocusTarget(targets, _settingsButton);
         AddFocusTarget(targets, _closeButton);
-
-        if (_settingsSection?.Visible == true)
-        {
-            AddFocusTarget(targets, _displayNameInput);
-            AddFocusTarget(targets, _toggleNetworkSettingsButton);
-            if (_networkSettingsContainer?.Visible == true)
-            {
-                AddFocusTarget(targets, _serverBaseUrlInput);
-                AddFocusTarget(targets, _createRoomTokenInput);
-                AddFocusTarget(targets, _applyServerOverrideButton);
-                AddFocusTarget(targets, _toggleSensitiveNetworkButton);
-                AddFocusTarget(targets, _clearNetworkOverridesButton);
-            }
-            AddFocusTarget(targets, _repairSaveButton);
-            AddFocusTarget(targets, _copyDebugReportButton);
-        }
 
         AddFocusTarget(targets, _roomSearchInput);
         AddFocusTarget(targets, _roomFilterMenuButton);
@@ -1763,7 +1790,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             CustomMinimumSize = new Vector2(200f, 0f),
             SizeFlagsVertical = SizeFlags.ExpandFill
         };
-        _sidebarContainer.AddThemeConstantOverride("separation", 12);
+        _sidebarContainer.AddThemeConstantOverride("separation", 8);
 
         _roomDetailPanel = BuildSelectedRoomDetailPanel();
         _sidebarContainer.AddChild(_roomDetailPanel);
@@ -1841,6 +1868,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _statusLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         _statusLabel.Visible = false;
         body.AddChild(_statusLabel);
+        card.Name = "RoomDetailsCard";
         section.AddChild(card);
         section.AddChild(BuildActionCard());
         return section;
@@ -1850,7 +1878,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     {
         Label label = CreateBodyLabel($"{key}: {value}");
         label.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-        label.AddThemeFontSizeOverride("font_size", 13);
+        label.AddThemeFontSizeOverride("font_size", 14);
         label.AddThemeColorOverride("font_color", TextMutedColor);
         parent.AddChild(label);
         return label;
@@ -1864,15 +1892,66 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
 
         Control? focusToRestore = CaptureMainContentFocusTarget();
+        if (_roomDetailPanel is not VBoxContainer details || _serverChatFrame == null) return;
+        if (_threeColumns && _detailsScroll == null)
+        {
+            Control card = details.GetChild<Control>(0);
+            _detailsScroll = new ScrollContainer
+            {
+                Name = "MobileDetailsScroll", HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+                SizeFlagsVertical = SizeFlags.ExpandFill, FollowFocus = true
+            };
+            details.AddChild(_detailsScroll);
+            details.MoveChild(_detailsScroll, 0);
+            AttachChild(_detailsScroll, card);
+            details.GetChild<Control>(1).SizeFlagsVertical = SizeFlags.ShrinkEnd;
+        }
+        else if (!_threeColumns && _detailsScroll != null)
+        {
+            Control card = _detailsScroll.GetChild<Control>(0);
+            AttachChild(details, card);
+            details.MoveChild(card, 0);
+            details.RemoveChild(_detailsScroll);
+            _detailsScroll.QueueFree();
+            _detailsScroll = null;
+            details.GetChild<Control>(1).SizeFlagsVertical = SizeFlags.ExpandFill;
+        }
+        if (!_threeColumns && _serverChatFrame.GetParent() != _sidebarContainer)
+        {
+            _serverChatFrame.SetAnchorsAndOffsetsPreset(LayoutPreset.TopLeft);
+            AttachChild(_sidebarContainer, _serverChatFrame);
+        }
         foreach (Node child in _mainContentHost.GetChildren())
         {
             _mainContentHost.RemoveChild(child);
             child.QueueFree();
         }
 
-        if (_layoutMode == LobbyLayoutMode.Compact)
+        if (_threeColumns)
         {
-            const float sidebarFraction = 0.4f;
+            _compactSidebarScroll = null;
+            Control wrapper = new() { Name = "MobileLobbyColumns" };
+            _mainContentHost.AddChild(wrapper);
+            wrapper.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+            void Place(Control column, float left, float right)
+            {
+                column.GetParent()?.RemoveChild(column);
+                wrapper.AddChild(column);
+                column.AnchorLeft = left;
+                column.AnchorRight = right;
+                column.AnchorTop = 0;
+                column.AnchorBottom = 1;
+                column.OffsetLeft = left == 0 ? 0 : 4;
+                column.OffsetRight = right == 1 ? 0 : -4;
+                column.OffsetTop = column.OffsetBottom = 0;
+            }
+            Place(_roomStagePanel, 0, 0.50f);
+            Place(_sidebarContainer, 0.50f, 0.74f);
+            Place(_serverChatFrame, 0.74f, 1);
+        }
+        else if (_layoutMode == LobbyLayoutMode.Compact)
+        {
+            float sidebarFraction = _sidebarFraction;
             const float gapPx = 12f;
             float halfGap = gapPx / 2f;
             Control wrapper = new()
@@ -1916,8 +1995,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             _compactSidebarScroll = null;
             // Anchor-based proportional layout: use a plain Control wrapper
             // so the cleanup loop frees the wrapper, not the panels themselves.
-            const float sidebarFraction = 0.25f;    // sidebar = 25% of width (3:1 ratio)
-            const float gapPx = 16f;
+            float sidebarFraction = _sidebarFraction;
+            const float gapPx = 12f;
             float halfGap = gapPx / 2f;
 
             Control wrapper = new()
@@ -1933,7 +2012,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             wrapper.AddChild(_roomStagePanel);
             wrapper.AddChild(_sidebarContainer);
 
-            // Room list: left 0% → 75%, full height
+            // Both columns share the same split and outer height.
             _roomStagePanel.AnchorLeft = 0f;
             _roomStagePanel.AnchorRight = 1f - sidebarFraction;
             _roomStagePanel.AnchorTop = 0f;
@@ -1943,7 +2022,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             _roomStagePanel.OffsetTop = 0f;
             _roomStagePanel.OffsetBottom = 0f;
 
-            // Sidebar: right 75% → 100%, full height
             _sidebarContainer.AnchorLeft = 1f - sidebarFraction;
             _sidebarContainer.AnchorRight = 1f;
             _sidebarContainer.AnchorTop = 0f;
@@ -1965,7 +2043,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             return null;
         }
         return (_roomStagePanel != null && IsDescendantOf(focus, _roomStagePanel) ||
-                _sidebarContainer != null && IsDescendantOf(focus, _sidebarContainer))
+                _sidebarContainer != null && IsDescendantOf(focus, _sidebarContainer) ||
+                _serverChatFrame != null && IsDescendantOf(focus, _serverChatFrame))
             ? focus
             : null;
     }
@@ -2008,7 +2087,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             child.QueueFree();
         }
 
-        BoxContainer layout = _layoutMode == LobbyLayoutMode.Compact
+        BoxContainer layout = _stackHeader
             ? new VBoxContainer()
             : new HBoxContainer();
         layout.SetAnchorsPreset(LayoutPreset.FullRect);
@@ -2024,7 +2103,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _headerBrandRow.SizeFlagsVertical = SizeFlags.ShrinkCenter;
 
         _headerToolbar.SizeFlagsVertical = SizeFlags.ShrinkCenter;
-        _headerToolbar.SizeFlagsHorizontal = _layoutMode == LobbyLayoutMode.Compact
+        _headerToolbar.SizeFlagsHorizontal = _stackHeader
             ? SizeFlags.Fill
             : SizeFlags.ShrinkEnd;
     }
@@ -2035,6 +2114,30 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         parent.AddChild(child);
     }
 
+    internal void SetAndroidLayoutForTests(bool android)
+    {
+        _androidLayout = android;
+        ApplyResponsiveLayout();
+    }
+
+    private Vector2 ApplyLobbyScale(Vector2 viewport)
+    {
+        if (_scaleRoot == null) return viewport;
+        int requested = _scaleChoice == 0 ? (_androidLayout ? 150 : 100) : _scaleChoice;
+        // Keep a usable landscape canvas and leave the game window's own scale alone.
+        bool fitColumns = _androidLayout && viewport.X >= 1060 && viewport.Y >= 440;
+        float limit = Math.Max(1f, Math.Min(viewport.X / (fitColumns ? 1060f : 800f),
+            viewport.Y / (fitColumns ? 440f : 390f)));
+        float scale = Math.Min(requested / 100f, limit);
+        _scaleRoot.Size = viewport / scale;
+        _scaleRoot.Scale = Vector2.One * scale;
+        SetLabelText(_scaleLabel, $"大厅缩放  ·  {scale * 100:0}%" +
+            (scale < requested / 100f ? "（已适配窗口）" : ""));
+        foreach (var (value, chip) in _scaleButtons)
+            ApplyFilterChipStyle(chip, value == _scaleChoice);
+        return _scaleRoot.Size;
+    }
+
     private void ApplyResponsiveLayout()
     {
         if (!IsInsideTree())
@@ -2043,11 +2146,17 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
 
         Vector2 size = Size.X > 0f && Size.Y > 0f ? Size : GetViewportRect().Size;
+        size = ApplyLobbyScale(size);
         float aspectRatio = size.Y <= 0f ? 1f : size.X / size.Y;
         float uiScale = _uiScaleOverride ?? Math.Max(1f, GetWindow()?.ContentScaleFactor ?? 1f);
         bool compact = uiScale > 1.001f || size.X < 1180f || size.Y < 820f || aspectRatio < 1.34f;
         LobbyLayoutMode nextMode = compact ? LobbyLayoutMode.Compact : LobbyLayoutMode.Desktop;
-        bool layoutChanged = _layoutMode != nextMode;
+        float split = _androidLayout ? Math.Clamp(340f / size.X, 0.30f, 0.40f) : compact ? 0.40f : 0.25f;
+        bool threeColumns = _androidLayout && size.X >= 1060f && size.Y >= 440f && _serverChatFrame?.Visible == true;
+        bool layoutChanged = _layoutMode != nextMode || threeColumns != _threeColumns
+            || (!threeColumns && !Mathf.IsEqualApprox(split, _sidebarFraction));
+        _threeColumns = threeColumns;
+        _sidebarFraction = split;
         _layoutMode = nextMode;
 
         if (_frameMargin != null)
@@ -2055,16 +2164,17 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             if (compact)
             {
                 _frameMargin.OffsetLeft = 14f;
-                _frameMargin.OffsetTop = 14f;
+                _frameMargin.OffsetTop = 8f;
                 _frameMargin.OffsetRight = -14f;
-                _frameMargin.OffsetBottom = -14f;
+                _frameMargin.OffsetBottom = -8f;
             }
             else
             {
                 _frameMargin.OffsetLeft = 30f;
-                _frameMargin.OffsetTop = 26f;
+                float verticalInset = Math.Clamp((size.Y - 800f) / 6f, 10f, 20f);
+                _frameMargin.OffsetTop = verticalInset;
                 _frameMargin.OffsetRight = -30f;
-                _frameMargin.OffsetBottom = -26f;
+                _frameMargin.OffsetBottom = -verticalInset;
             }
         }
 
@@ -2075,9 +2185,16 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
         ApplySidebarPanelSizing();
 
+        bool stackHeader = compact && size.X < 800f;
+        _headerTitleLabel?.AddThemeFontSizeOverride("font_size", compact && size.X < 900f ? 20 : 26);
+        if (_headerSubtitleLabel != null) _headerSubtitleLabel.Visible = stackHeader || size.X >= 990f;
+        bool headerChanged = stackHeader != _stackHeader;
+        _stackHeader = stackHeader;
+        if (_frameMargin?.GetChild(0) is VBoxContainer root)
+            root.AddThemeConstantOverride("separation", compact ? 6 : 8);
         if (_headerContentHost != null)
         {
-            _headerContentHost.CustomMinimumSize = new Vector2(0f, compact ? 106f : 64f);
+            _headerContentHost.CustomMinimumSize = new Vector2(0f, stackHeader ? 106f : compact ? 48f : 50f);
         }
 
         if (_headerToolbar != null)
@@ -2111,7 +2228,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             _closeButton.CustomMinimumSize = new Vector2(compact ? 46f : 50f, compact ? 46f : 50f);
         }
 
-        if (layoutChanged || _headerContentHost?.GetChildCount() == 0)
+        if (layoutChanged || headerChanged || _headerContentHost?.GetChildCount() == 0)
         {
             RebuildHeaderLayout();
         }
@@ -2188,8 +2305,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         _serverChatPresentationRevision = revision;
         bool visible = state.Presentation != LanConnectServerChatPresentation.Unsupported;
+        bool visibilityChanged = _serverChatFrame.Visible != visible;
         _serverChatFrame.Visible = visible;
         _serverChatPanel.Visible = visible;
+        if (visibilityChanged && _androidLayout && _sidebarContainer?.GetParent() != null) ApplyResponsiveLayout();
         if (publishStateVisibility)
         {
             state.SetVisible(visible && IsInsideTree() && IsVisibleInTree());
@@ -2223,10 +2342,20 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
 
         bool compact = _layoutMode == LobbyLayoutMode.Compact;
-        _roomDetailPanel.CustomMinimumSize = new Vector2(0f, compact ? 390f : 310f);
-        _serverChatFrame.CustomMinimumSize = new Vector2(0f, compact ? 330f : 250f);
-        _roomDetailPanel.SizeFlagsVertical = compact ? SizeFlags.ShrinkBegin : SizeFlags.ExpandFill;
-        _serverChatFrame.SizeFlagsVertical = compact ? SizeFlags.ShrinkBegin : SizeFlags.ExpandFill;
+        if (_threeColumns)
+        {
+            _roomDetailPanel.CustomMinimumSize = Vector2.Zero;
+            _roomDetailPanel.SizeFlagsVertical = SizeFlags.ExpandFill;
+            _serverChatFrame.CustomMinimumSize = Vector2.Zero;
+            _serverChatFrame.SizeFlagsVertical = SizeFlags.ExpandFill;
+            _serverChatPanel?.SetCompactLayout(true);
+            return;
+        }
+        _roomDetailPanel.CustomMinimumSize = new Vector2(0f, 380f);
+        bool phone = compact && _androidLayout;
+        _serverChatFrame.CustomMinimumSize = new Vector2(0f, phone ? 184f : compact ? 330f : 224f);
+        _roomDetailPanel.SizeFlagsVertical = compact || _serverChatFrame.Visible ? SizeFlags.ShrinkBegin : SizeFlags.ExpandFill;
+        _serverChatFrame.SizeFlagsVertical = compact && !phone ? SizeFlags.ShrinkBegin : SizeFlags.ExpandFill;
         _roomDetailPanel.SizeFlagsStretchRatio = 1f;
         _serverChatFrame.SizeFlagsStretchRatio = 1.15f;
         _serverChatPanel?.SetCompactLayout(compact);
@@ -2279,6 +2408,9 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             : $"{room.Version} · MOD {room.ModVersion}";
         _selectedRoomVersionLabel.Text = $"版本: {version}";
         _selectedRoomProtocolLabel.Text = $"协议: {BuildRoomProtocolSummary(room)}";
+        if (room.SavedRun != null && canJoin)
+            access += $"，续局可接管 {GetAvailableSavedRunSlots(room).Count} 个角色";
+        if (room.RelayState == "planned") access += "，等待房主注册中继";
         _selectedRoomAccessLabel.Text = $"状态: {access}";
     }
 
@@ -2411,7 +2543,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private Control BuildActionCard()
     {
-        PanelContainer card = CreatePixelBorderPanel(background: CardColor, padding: 16);
+        PanelContainer card = CreatePixelBorderPanel(background: CardColor, padding: 12);
         card.SizeFlagsVertical = SizeFlags.ExpandFill;
         VBoxContainer body = new();
         body.AddThemeConstantOverride("separation", 8);
@@ -2442,39 +2574,45 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         };
         body.AddChild(sep);
 
-        _createButton = CreateActionButton("CREATE", "先在本地起 ENet Host，再把房间发布到大厅。", () => TaskHelper.RunSafely(BeginCreateRoomFlowAsync()), primary: true, iconKind: GlyphIconKind.Plus);
-        body.AddChild(_createButton);
+        HBoxContainer actions = new() { Name = "RoomActions" };
+        actions.AddThemeConstantOverride("separation", 8);
+        body.AddChild(actions);
 
-        _joinButton = CreateActionButton("JOIN", "加入当前选中的房间，密码房会先弹出输入框。", JoinSelectedRoom, iconKind: GlyphIconKind.JoinArrow);
-        body.AddChild(_joinButton);
+        _createButton = CreateActionButton("建房", "先在本地起 ENet Host，再把房间发布到大厅。", () => TaskHelper.RunSafely(BeginCreateRoomFlowAsync()), primary: true, iconKind: GlyphIconKind.Plus);
+        _createButton.Name = "CreateRoom";
+        actions.AddChild(_createButton);
 
-        _refreshButton = CreateActionButton("REFRESH", "立即抓取最新房间列表，并重置自动刷新计时。", () => TaskHelper.RunSafely(RefreshRoomsAsync(userInitiated: true)), iconKind: GlyphIconKind.Refresh);
-        body.AddChild(_refreshButton);
+        _joinButton = CreateActionButton("加入", "加入当前选中的房间，密码房会先弹出输入框。", JoinSelectedRoom, iconKind: GlyphIconKind.JoinArrow);
+        _joinButton.Name = "JoinRoom";
+        actions.AddChild(_joinButton);
+
+        _refreshButton = CreateActionButton("刷新", "立即抓取最新房间列表，并重置自动刷新计时。", () => TaskHelper.RunSafely(RefreshRoomsAsync(userInitiated: true)), iconKind: GlyphIconKind.Refresh);
+        _refreshButton.Name = "RefreshRooms";
+        _refreshCaption = _refreshButton.FindChild("ButtonLabel", true, false) as Label;
+        actions.AddChild(_refreshButton);
 
         _closeRoomButton = CreateActionButton("关闭我的房间", "关闭当前托管中的大厅房间，并从房间列表里移除。", () => TaskHelper.RunSafely(CloseMyRoomAsync()), danger: true);
         _closeRoomButton.Visible = false;
-        body.AddChild(_closeRoomButton);
 
-        // Spacer before status indicators (reference: mt-3 = 12px)
-        Control statusSpacer = new() { CustomMinimumSize = new Vector2(0f, 6f) };
-        body.AddChild(statusSpacer);
-
-        // Status box (sunken/inset style) with structured KEY: VALUE rows
-        PanelContainer statusBox = new() { ClipContents = true };
-        statusBox.AddThemeStyleboxOverride("panel", CreatePixelStyle(SurfaceMutedColor, BorderColor, borderWidth: 2, padding: 8, shadowSize: 0));
-        VBoxContainer statusBody = new();
-        statusBody.AddThemeConstantOverride("separation", 4);
+        // A single, permanent row keeps the chat viewport stable during polling.
+        PanelContainer statusBox = new() { Name = "ActionStatusBox", ClipContents = true };
+        var statusStyle = CreatePixelStyle(SurfaceMutedColor, BorderColor, borderWidth: 1, padding: 6, shadowSize: 0);
+        statusStyle.ContentMarginLeft = statusStyle.ContentMarginRight = 0;
+        statusBox.AddThemeStyleboxOverride("panel", statusStyle);
+        HBoxContainer statusBody = new();
+        statusBody.AddThemeConstantOverride("separation", 8);
         statusBox.AddChild(statusBody);
-
-        (_actionCreateStatusDot, _actionCreateStatusValue) = BuildActionStatusRow(statusBody, "CREATE:");
-        (_actionJoinStatusDot, _actionJoinStatusValue) = BuildActionStatusRow(statusBody, "JOIN:");
-        (_actionSyncStatusDot, _actionSyncStatusValue, _actionSyncStatusRow) = BuildActionStatusRowWithContainer(statusBody, "");
+        _createStatus = AddActionStatus(statusBody, "CreateStatus", "建房");
+        _joinStatus = AddActionStatus(statusBody, "JoinStatus", "加入");
+        _syncStatus = AddActionStatus(statusBody, "SyncStatus", "同步");
+        UpdateSyncStatus();
 
         // Keep legacy label hidden for any code that still references it
         _actionAvailabilityLabel = new Label { Visible = false };
         statusBody.AddChild(_actionAvailabilityLabel);
 
         body.AddChild(statusBox);
+        body.AddChild(_closeRoomButton);
         return card;
     }
 
@@ -2702,53 +2840,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private Control BuildFilterDialog()
     {
-        Control shell = CreateDialogShell(out VBoxContainer body);
+        Control shell = CreateDialogShell(out VBoxContainer body, spacious: true, filters: true);
+        shell.Name = "RoomFilters";
         _filterDialogContainer = shell;
-
-        // ── Header row: title (left) + red close button (right) ──
-        HBoxContainer header = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        header.AddThemeConstantOverride("separation", 10);
-        body.AddChild(header);
-
-        Label title = CreateSectionLabel("筛选条件");
-        title.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        header.AddChild(title);
-
-        Button closeBtn = new()
-        {
-            Text = UiText("✕"),
-            CustomMinimumSize = new Vector2(44f, 44f),
-            TooltipText = UiText("关闭筛选面板")
-        };
-        if (Shape.Glass)
-        {
-            ApplyGlassDestructiveStyle(closeBtn, 10, fontSize: 18);
-        }
-        else
-        {
-            // Red close button with press animation
-            Color dangerHover = DangerHoverColor;
-            Color dangerPressed = new(DangerHoverColor, 0.85f);
-            closeBtn.AddThemeStyleboxOverride("normal", CreatePixelPressStyle(DangerColor, DangerColor, 2, 10, 3, 0));
-            closeBtn.AddThemeStyleboxOverride("hover", CreatePixelPressStyle(dangerHover, DangerColor, 2, 10, 3, 1));
-            closeBtn.AddThemeStyleboxOverride("pressed", CreatePixelPressStyle(dangerPressed, DangerColor, 2, 10, 3, 3));
-            closeBtn.AddThemeStyleboxOverride("focus", CreatePixelPressStyle(dangerHover, DangerColor, 2, 10, 3, 1));
-            closeBtn.AddThemeColorOverride("font_color", DangerFgColor);
-            closeBtn.AddThemeColorOverride("font_hover_color", DangerFgColor);
-            closeBtn.AddThemeColorOverride("font_pressed_color", DangerFgColor);
-            closeBtn.AddThemeFontSizeOverride("font_size", 18);
-        }
-        closeBtn.Connect(BaseButton.SignalName.Pressed, Callable.From(CloseFilterDialog));
-        header.AddChild(closeBtn);
-
-        // ── Separator ──
-        body.AddChild(new ColorRect
-        {
-            Color = BorderColor,
-            CustomMinimumSize = new Vector2(0f, 2f),
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            MouseFilter = MouseFilterEnum.Ignore
-        });
+        body.AddThemeConstantOverride("separation", 10);
 
         // ── Section: 房间类型 ──
         body.AddChild(CreateBodyLabel("房间类型"));
@@ -2760,7 +2855,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _filterPublicButton = CreateFilterToggleButton("公开", () =>
         {
             _showPublicRooms = !_showPublicRooms;
-            SyncFilterDialogButtons();
             ApplyRoomFilterState("dialog_public");
         });
         accessRow.AddChild(_filterPublicButton);
@@ -2768,7 +2862,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _filterLockedButton = CreateFilterToggleButton("上锁", () =>
         {
             _showLockedRooms = !_showLockedRooms;
-            SyncFilterDialogButtons();
             ApplyRoomFilterState("dialog_locked");
         });
         accessRow.AddChild(_filterLockedButton);
@@ -2776,43 +2869,76 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _filterJoinableButton = CreateFilterToggleButton("可加入", () =>
         {
             _joinableOnlyFilter = !_joinableOnlyFilter;
-            SyncFilterDialogButtons();
             ApplyRoomFilterState("dialog_joinable");
         });
         accessRow.AddChild(_filterJoinableButton);
 
-        // ── Section: 游戏模式 ──
-        body.AddChild(CreateBodyLabel("游戏模式"));
-
-        HBoxContainer modeRow = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        modeRow.AddThemeConstantOverride("separation", 10);
-        body.AddChild(modeRow);
-
-        _filterStandardButton = CreateFilterToggleButton("标准模式", () =>
+        HFlowContainer Group(string caption)
         {
-            _showStandardMode = !_showStandardMode;
-            SyncFilterDialogButtons();
-            ApplyRoomFilterState("dialog_standard");
-        });
-        modeRow.AddChild(_filterStandardButton);
+            body.AddChild(CreateBodyLabel(caption));
+            HFlowContainer row = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+            row.AddThemeConstantOverride("h_separation", 8);
+            row.AddThemeConstantOverride("v_separation", 6);
+            body.AddChild(row);
+            return row;
+        }
 
-        _filterDailyButton = CreateFilterToggleButton("多人每日挑战", () =>
+        var modes = Group("游戏模式 · 可多选");
+        foreach (var (key, label) in FilterModes.Prepend(("", "不限")))
         {
-            _showDailyMode = !_showDailyMode;
-            SyncFilterDialogButtons();
-            ApplyRoomFilterState("dialog_daily");
-        });
-        modeRow.AddChild(_filterDailyButton);
-
-        _filterCustomButton = CreateFilterToggleButton("自定义模式", () =>
-        {
-            _showCustomMode = !_showCustomMode;
-            SyncFilterDialogButtons();
-            ApplyRoomFilterState("dialog_custom");
-        });
-        modeRow.AddChild(_filterCustomButton);
-
+            Button chip = CreateFilterToggleButton(label, () => ToggleFilter(_selectedModes, key));
+            chip.Name = "Mode_" + key;
+            modes.AddChild(chip);
+            _modeButtons.Add(key, chip);
+        }
+        _versionRow = Group("游戏版本 · 可多选");
+        _versionRow.Name = "GameVersions";
         return shell;
+    }
+
+    private void ToggleFilter(HashSet<string> selection, string key)
+    {
+        if (key.Length == 0) selection.Clear();
+        else if (!selection.Add(key)) selection.Remove(key);
+        ApplyRoomFilterState(selection == _selectedModes ? "mode" : "version");
+    }
+
+    private static string VersionKey(string? version)
+    {
+        string value = version?.Trim() ?? "";
+        if (value.Length > 1 && value[0] is 'v' or 'V' && char.IsDigit(value[1])) value = value[1..];
+        return value.Length == 0 ? "未知版本" : value;
+    }
+
+    private static string VersionCaption(string key) => char.IsDigit(key[0]) ? "v" + key : key;
+
+    private void SyncVersionOptions()
+    {
+        if (_versionRow == null) return;
+        var keys = _rooms.Select(r => VersionKey(r.Version)).Concat(_selectedVersions)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(key => System.Version.TryParse(key.Split('-')[0], out var v) ? v : null)
+            .ThenBy(key => key, StringComparer.OrdinalIgnoreCase).Prepend("").ToArray();
+        foreach (string stale in _versionButtons.Keys.Except(keys, StringComparer.OrdinalIgnoreCase).ToArray())
+        {
+            var button = _versionButtons[stale];
+            _versionRow.RemoveChild(button);
+            button.QueueFree();
+            _versionButtons.Remove(stale);
+        }
+        int index = 0;
+        foreach (string key in keys)
+        {
+            if (!_versionButtons.TryGetValue(key, out var button))
+            {
+                button = CreateFilterToggleButton(key == "" ? "不限" : VersionCaption(key),
+                    () => ToggleFilter(_selectedVersions, key));
+                _versionRow.AddChild(button);
+                _versionButtons.Add(key, button);
+            }
+            if (button.GetIndex() != index) _versionRow.MoveChild(button, index);
+            index++;
+        }
     }
 
     private Button CreateFilterToggleButton(string text, Action onPressed)
@@ -2827,26 +2953,24 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return button;
     }
 
-    private void SyncFilterDialogButtons()
+    private void SyncFilterDialogButtons(int matches)
     {
         if (_filterPublicButton != null) ApplyFilterChipStyle(_filterPublicButton, _showPublicRooms);
         if (_filterLockedButton != null) ApplyFilterChipStyle(_filterLockedButton, _showLockedRooms);
         if (_filterJoinableButton != null) ApplyFilterChipStyle(_filterJoinableButton, _joinableOnlyFilter);
-        if (_filterStandardButton != null) ApplyFilterChipStyle(_filterStandardButton, _showStandardMode);
-        if (_filterDailyButton != null) ApplyFilterChipStyle(_filterDailyButton, _showDailyMode);
-        if (_filterCustomButton != null) ApplyFilterChipStyle(_filterCustomButton, _showCustomMode);
-        // Also update the 筛选 button accent state in the search bar
-        if (_roomFilterMenuButton != null)
-        {
-            ApplyInlineButtonStyle(_roomFilterMenuButton, HasRoomSearchOrFilter());
-        }
+        SyncVersionOptions();
+        foreach (var (key, chip) in _modeButtons)
+            ApplyFilterChipStyle(chip, key == "" ? _selectedModes.Count == 0 : _selectedModes.Contains(key));
+        foreach (var (key, chip) in _versionButtons)
+            ApplyFilterChipStyle(chip, key == "" ? _selectedVersions.Count == 0 : _selectedVersions.Contains(key));
+        SetLabelText(_matchCount, $"匹配 {matches} / {_rooms.Count}");
     }
 
     private void OpenFilterDialog()
     {
         if (_filterDialogContainer == null) return;
         RememberDialogReturnFocus();
-        SyncFilterDialogButtons();
+        SyncFilterDialogButtons(GetFilteredRooms().Count);
         _filterDialogContainer.Visible = true;
         _filterDialogContainer.MoveToFront();
         _filterPublicButton?.GrabFocus();
@@ -2982,6 +3106,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         || _progressDialogContainer?.Visible == true
         || _resumeSlotDialogContainer?.Visible == true
         || _filterDialogContainer?.Visible == true
+        || _settingsSection?.Visible == true
         || _inviteConfirmDialogContainer?.Visible == true;
 
     private void ToggleThemeMenu()
@@ -3026,10 +3151,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         Vector2 minimum = _themeMenuPanel.GetCombinedMinimumSize();
         panelSize = new Vector2(Math.Max(panelSize.X, minimum.X), Math.Max(panelSize.Y, minimum.Y));
 
-        Rect2 anchor = _themeButton.GetGlobalRect();
-        Vector2 origin = new(
-            anchor.End.X - panelSize.X - GlobalPosition.X,
-            anchor.End.Y + 6f - GlobalPosition.Y);
+        Vector2 anchor = _themeMenuContainer.GetGlobalTransform().AffineInverse() * _themeButton.GetGlobalRect().End;
+        Vector2 origin = new(anchor.X - panelSize.X, anchor.Y + 6f);
 
         Vector2 bounds = _themeMenuContainer.Size;
         if (bounds.X > 0f && bounds.Y > 0f)
@@ -3086,10 +3209,13 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         fresh._joinableOnlyFilter = _joinableOnlyFilter;
         fresh._showPublicRooms = _showPublicRooms;
         fresh._showLockedRooms = _showLockedRooms;
-        fresh._showStandardMode = _showStandardMode;
-        fresh._showDailyMode = _showDailyMode;
-        fresh._showCustomMode = _showCustomMode;
+        fresh._selectedModes.UnionWith(_selectedModes);
+        fresh._selectedVersions.UnionWith(_selectedVersions);
         fresh._currentPageIndex = _currentPageIndex;
+        fresh._roomsPerPage = _roomsPerPage;
+        fresh._hasSyncedRooms = _hasSyncedRooms;
+        fresh._newRoomIds.UnionWith(_newRoomIds);
+        fresh.UpdateRefreshCaption();
 
         int index = GetIndex();
         Name = LanConnectConstants.LobbyOverlayName + "_retired";
@@ -3107,7 +3233,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         QueueFree();
     }
 
-    private Control CreateDialogShell(out VBoxContainer body, bool spacious = false)
+    private Control CreateDialogShell(out VBoxContainer body, bool spacious = false, bool settings = false, bool filters = false)
     {
         Control shell = new()
         {
@@ -3135,8 +3261,11 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         if (spacious)
         {
             VBoxContainer dialogBody = body;
-            _createDialogCard = card;
-            _createDialogBody = dialogBody;
+            if (!settings && !filters)
+            {
+                _createDialogCard = card;
+                _createDialogBody = dialogBody;
+            }
             shell.AddChild(card);
             ScrollContainer scroll = new()
             {
@@ -3146,7 +3275,43 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
                 FollowFocus = true
             };
-            card.AddChild(scroll);
+            HBoxContainer? header = null;
+            if (settings || filters)
+            {
+                var stack = new VBoxContainer();
+                card.AddChild(stack);
+                header = new HBoxContainer();
+                stack.AddChild(header);
+                var title = CreateSectionLabel(filters ? "筛选条件" : "玩家与网络");
+                title.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+                header.AddChild(title);
+                if (filters)
+                {
+                    header.AddThemeConstantOverride("separation", 12);
+                    _matchCount = CreateBodyLabel("");
+                    _matchCount.Name = "MatchCount";
+                    _matchCount.SizeFlagsVertical = SizeFlags.ShrinkCenter;
+                    header.AddChild(_matchCount);
+                    var reset = CreateInlineButton("重置", ClearRoomFiltersAndSearch);
+                    reset.Name = "ResetFilters";
+                    header.AddChild(reset);
+                }
+                Action dismiss = filters ? CloseFilterDialog : ToggleSettingsVisibility;
+                var close = CreateToolbarIconButton(filters ? "关闭筛选" : "关闭设置", dismiss, GlyphIconKind.XClose);
+                close.Name = filters ? "CloseFilters" : "CloseSettings";
+                header.AddChild(close);
+                stack.AddChild(scroll);
+                veil.GuiInput += input =>
+                {
+                    if (input is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left }
+                        or InputEventScreenTouch { Pressed: true })
+                    {
+                        veil.AcceptEvent();
+                        if (shell.Visible) dismiss();
+                    }
+                };
+            }
+            else card.AddChild(scroll);
             scroll.AddChild(body);
 
             void UpdateLayout()
@@ -3161,8 +3326,9 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 float availableWidth = Math.Max(1f, viewport.X - margin * 2f);
                 float availableHeight = Math.Max(1f, viewport.Y - margin * 2f);
                 float width = Math.Min(760f, availableWidth);
-                float desiredHeight = Math.Min(dialogBody.GetCombinedMinimumSize().Y + 44f, 820f);
-                float height = Math.Min(Math.Max(420f, desiredHeight), availableHeight);
+                float headerHeight = header == null ? 0f : header.GetCombinedMinimumSize().Y + 12f;
+                float desiredHeight = Math.Min(dialogBody.GetCombinedMinimumSize().Y + 44f + headerHeight, 820f);
+                float height = Math.Min(Math.Max(filters ? 0f : 420f, desiredHeight), availableHeight);
                 card.Position = new Vector2(
                     MathF.Round((viewport.X - width) * 0.5f),
                     MathF.Round((viewport.Y - height) * 0.5f));
@@ -3170,6 +3336,11 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             }
 
             shell.Resized += UpdateLayout;
+            if (settings || filters)
+            {
+                shell.VisibilityChanged += UpdateLayout;
+                dialogBody.MinimumSizeChanged += UpdateLayout;
+            }
             Callable.From(UpdateLayout).CallDeferred();
         }
         else
@@ -3377,6 +3548,66 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return row;
     }
 
+    private void FollowSelectedRoom()
+    {
+        int index = GetFilteredRooms().FindIndex(room => room.RoomId == _selectedRoomId);
+        if (index >= 0) _currentPageIndex = index / _roomsPerPage;
+    }
+
+    private void UpdateRefreshCaption()
+    {
+        int count = _newRoomIds.Count;
+        SetLabelText(_refreshCaption, count == 0 ? "刷新" : $"刷新 +{count}");
+        if (_refreshButton?.FindChild("ActionIcon", true, false) is Control icon)
+            icon.Visible = count == 0;
+    }
+
+    internal void ApplyRoomSnapshot(IReadOnlyList<LobbyRoomSummary> incoming, bool userInitiated)
+    {
+        var next = new List<LobbyRoomSummary>(incoming.Count);
+        if (userInitiated || !_hasSyncedRooms && _rooms.Count == 0)
+        {
+            next.AddRange(incoming);
+            _newRoomIds.Clear();
+            _currentPageIndex = 0;
+        }
+        else
+        {
+            // Keep survivors in their slots. Fill vacancies before appending new arrivals.
+            var live = incoming.ToDictionary(r => r.RoomId, StringComparer.Ordinal);
+            var previous = _rooms.Select(r => r.RoomId).ToHashSet(StringComparer.Ordinal);
+            var arrivals = new Queue<LobbyRoomSummary>(incoming.Where(r => !previous.Contains(r.RoomId)));
+            _newRoomIds.IntersectWith(live.Keys);
+            _newRoomIds.UnionWith(arrivals.Select(r => r.RoomId));
+            foreach (var old in _rooms)
+            {
+                if (live.TryGetValue(old.RoomId, out var current)) next.Add(current);
+                else if (arrivals.Count > 0) next.Add(arrivals.Dequeue());
+            }
+            next.AddRange(arrivals);
+        }
+
+        _hasSyncedRooms = true;
+        UpdateRefreshCaption();
+        bool changed = userInitiated || !AreRoomListsVisuallyEquivalent(_rooms, next);
+        _rooms.Clear();
+        _rooms.AddRange(next);
+        if (changed)
+        {
+            if (!userInitiated) FollowSelectedRoom();
+            RebuildRoomStage();
+        }
+        else
+        {
+            foreach (var room in _rooms)
+                if (_cards.TryGetValue(room.RoomId, out var view))
+                    view.Update(room, room.RoomId == _selectedRoomId);
+            UpdateHealthIndicator();
+            UpdatePageControls(GetFilteredRooms().Count);
+            RefreshSelectedRoomDetails();
+        }
+    }
+
     private async Task<bool> RefreshRoomsAsync(
         bool userInitiated = false,
         bool allowActionInFlight = false,
@@ -3401,8 +3632,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         try
         {
-            List<LobbyRoomSummary> previousRooms = new(_rooms);
-            string? selectedRoomId = GetSelectedRoom()?.RoomId ?? _selectedRoomId;
             using LobbyApiClient apiClient = LobbyApiClient.CreateConfigured();
             Task<double?> probeTask = MeasureLobbyProbeRttSafeAsync(apiClient, cancellationToken);
             Task<(bool Success, IReadOnlyList<LobbyAnnouncementItem> Items)> announcementTask = FetchAnnouncementsSafeAsync(apiClient, cancellationToken);
@@ -3413,8 +3642,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             (bool announcementSuccess, IReadOnlyList<LobbyAnnouncementItem> announcementItems) = await announcementTask;
             _lastLobbyRttMs = measuredProbeRtt ?? -1d;
             _consecutiveRefreshFailures = 0;
-            _rooms.Clear();
-            _rooms.AddRange(rooms);
             if (announcementSuccess)
             {
                 ApplyAnnouncements(announcementItems);
@@ -3424,28 +3651,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 EnsureAnnouncementFallback();
             }
 
-            if (!string.IsNullOrWhiteSpace(selectedRoomId) && _rooms.Exists(room => room.RoomId == selectedRoomId))
-            {
-                _selectedRoomId = selectedRoomId;
-            }
-            else
-            {
-                _selectedRoomId = _rooms.Count > 0 ? _rooms[0].RoomId : null;
-            }
-
-            bool roomStageChanged = userInitiated
-                                    || !AreRoomListsVisuallyEquivalent(previousRooms, _rooms)
-                                    || !string.Equals(selectedRoomId, _selectedRoomId, StringComparison.Ordinal);
-            if (roomStageChanged)
-            {
-                RebuildRoomStage();
-            }
-            else
-            {
-                UpdateHealthIndicator();
-                UpdatePageControls(GetFilteredRooms().Count);
-                RefreshSelectedRoomDetails();
-            }
+            ApplyRoomSnapshot(rooms, userInitiated);
 
             GD.Print(
                 $"sts2_lan_connect overlay: refresh completed with {_rooms.Count} rooms, probeRttMs={(measuredProbeRtt.HasValue ? $"{measuredProbeRtt.Value:0}" : "<unavailable>")}");
@@ -3558,9 +3764,34 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _announcementCarousel?.SetAnnouncements(_announcements);
     }
 
+    private sealed record RoomCardView(LobbyRoomSummary Room, bool Host, LanConnectLobbyTheme Theme,
+        Control Root, RoomMetaColumns Columns, Action<LobbyRoomSummary, bool> Update);
+
+    private readonly Dictionary<string, RoomCardView> _cards = new(StringComparer.Ordinal);
+    private readonly List<Control> _spacers = new();
+
+    private void RemoveUnusedCards(IReadOnlyList<LobbyRoomSummary> rooms)
+    {
+        foreach (RoomCardView view in _cards.Values.ToArray())
+        {
+            LobbyRoomSummary? next = rooms.FirstOrDefault(r => r.RoomId == view.Room.RoomId);
+            if (next != null && view.Host == (LanConnectLobbyRuntime.Instance?.ActiveRoomId == next.RoomId)
+                && view.Theme == LobbyTheme && AreRoomCardsVisuallyEquivalent(view.Room, next, ignoreCounts: true)
+                && GodotObject.IsInstanceValid(view.Root) && view.Root.GetParent() == _roomListContainer)
+                continue;
+
+            _cards.Remove(view.Room.RoomId);
+            if (GodotObject.IsInstanceValid(view.Root))
+            {
+                view.Root.GetParent()?.RemoveChild(view.Root);
+                view.Root.QueueFree();
+            }
+        }
+    }
+
     private void RebuildRoomStage()
     {
-        if (_roomListContainer == null || _roomListSummaryLabel == null || _roomHintLabel == null || _pageSummaryLabel == null)
+        if (_roomListContainer == null || _roomListSummaryLabel == null || _pageSummaryLabel == null)
         {
             return;
         }
@@ -3571,14 +3802,24 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             _pendingRoomCardFocusRestoreId = focusedRoomId;
         }
 
-        foreach (Node child in _roomListContainer.GetChildren())
-        {
-            child.QueueFree();
-        }
-
         UpdateHealthIndicator();
         List<LobbyRoomSummary> filteredRooms = GetFilteredRooms();
-        ClampCurrentPage(filteredRooms.Count);
+        if (_filterDialogContainer is { Visible: true }) SyncFilterDialogButtons(filteredRooms.Count);
+        List<LobbyRoomSummary> pageRooms = GetVisibleRooms(filteredRooms);
+        RemoveUnusedCards(pageRooms);
+        int slots = pageRooms.Count == 0 ? 0 : _roomsPerPage - pageRooms.Count;
+        _spacers.RemoveAll(c => !GodotObject.IsInstanceValid(c) || c.GetParent() != _roomListContainer);
+        while (_spacers.Count > slots)
+            _spacers.RemoveAt(_spacers.Count - 1);
+        // Remove stale placeholders before inserting replacements. QueueFree alone leaves
+        // them participating in layout until the end of the frame.
+        foreach (Node child in _roomListContainer.GetChildren())
+        {
+            if (child is Control c && (_spacers.Contains(c) || _cards.Values.Any(v => v.Root == c)))
+                continue;
+            _roomListContainer.RemoveChild(child);
+            child.QueueFree();
+        }
 
         if (filteredRooms.Count == 0)
         {
@@ -3623,7 +3864,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             return;
         }
 
-        List<LobbyRoomSummary> pageRooms = GetVisibleRooms(filteredRooms);
         if (pageRooms.Count == 0)
         {
             _selectedRoomId = null;
@@ -3645,17 +3885,29 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         SetLabelText(_roomListSummaryLabel, $"房间 {_rooms.Count} → {filteredRooms.Count} · 筛选：{DescribeRoomFilterState()} · 已选：{FormatRoomName(selectedRoom.RoomName, 24)}");
         UpdatePageControls(filteredRooms.Count);
 
-        foreach (LobbyRoomSummary room in pageRooms)
+        for (int index = 0; index < pageRooms.Count; index++)
         {
-            bool isSelected = room.RoomId == _selectedRoomId;
-            bool isHostRoom = LanConnectLobbyRuntime.Instance?.ActiveRoomId == room.RoomId;
-            _roomListContainer.AddChild(CreateRoomCard(room, isSelected, isHostRoom));
-            _stageSelectedRoomId = _selectedRoomId;
+            LobbyRoomSummary room = pageRooms[index];
+            bool selected = room.RoomId == _selectedRoomId;
+            if (!_cards.TryGetValue(room.RoomId, out RoomCardView? view))
+            {
+                view = CreateRoomCard(room, selected, LanConnectLobbyRuntime.Instance?.ActiveRoomId == room.RoomId);
+                _cards.Add(room.RoomId, view);
+                _roomListContainer.AddChild(view.Root);
+            }
+            else
+            {
+                view.Update(room, selected);
+            }
+            if (view.Root.GetIndex() != index)
+                _roomListContainer.MoveChild(view.Root, index);
         }
+        _stageSelectedRoomId = _selectedRoomId;
+        QueueRoomColumnLayout();
 
-        // Pad with invisible spacers so the 5-slot grid is always full.
+        // Keep the final page at the same card height as a full page.
         // Each card already has ExpandFill + ratio 1; spacers match.
-        for (int i = pageRooms.Count; i < LanConnectConstants.LobbyRoomsPerPage; i++)
+        while (_spacers.Count < slots)
         {
             Control spacer = new()
             {
@@ -3663,6 +3915,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 SizeFlagsVertical = SizeFlags.ExpandFill,
                 SizeFlagsStretchRatio = 1f
             };
+            _spacers.Add(spacer);
             _roomListContainer.AddChild(spacer);
         }
 
@@ -3921,27 +4174,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return null;
     }
 
-    private Color GetRoomDetailColor(LobbyRoomSummary room, bool isHostRoom)
-    {
-        if (isHostRoom)
-        {
-            return SuccessColor;
-        }
-
-        if (string.Equals(room.Status, "starting", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(room.Status, "full", StringComparison.OrdinalIgnoreCase))
-        {
-            return DangerColor;
-        }
-
-        if (room.SavedRun != null || room.RequiresPassword || string.Equals(room.RelayState, "planned", StringComparison.OrdinalIgnoreCase))
-        {
-            return WarningColor;
-        }
-
-        return TextMutedColor;
-    }
-
     private static Label CreateMetaLabel(string text)
     {
         Label label = CreateBodyLabel(text);
@@ -3958,26 +4190,86 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return label;
     }
 
-    private Control BuildRoomMetaRow(LobbyRoomSummary room)
-    {
-        HFlowContainer row = new()
-        {
-            SizeFlagsHorizontal = SizeFlags.ExpandFill
-        };
-        row.AddThemeConstantOverride("h_separation", 12);
-        row.AddThemeConstantOverride("v_separation", 4);
+    private sealed record RoomMetaColumns(HBoxContainer Row, Label Host, Label Game, Label Mod,
+        Label Protocol, Label Count, Label Resume);
 
-        row.AddChild(CreateMetaLabel($"HOST: {room.HostPlayerName}"));
-        row.AddChild(CreateMetaLabel($"GAME: {room.Version}"));
-        row.AddChild(CreateMetaLabel($"MOD: {room.ModVersion}"));
-        row.AddChild(CreateMetaLabel($"协议: {BuildRoomProtocolSummary(room)}"));
+    private bool _columnLayoutQueued;
+
+    private void QueueRoomColumnLayout()
+    {
+        if (_columnLayoutQueued) return;
+        _columnLayoutQueued = true;
+        Callable.From(AlignRoomColumns).CallDeferred();
+    }
+
+    private void AlignRoomColumns()
+    {
+        _columnLayoutQueued = false;
+        if (!IsInsideTree() || _cards.Count == 0) return;
+        var rows = _cards.Values.Select(card => card.Columns).ToArray();
+        float width = rows[0].Row.Size.X;
+        if (width <= 0) return; // Resized schedules another pass after initial layout.
+
+        static float Measure(Label label) => label.Text.Length == 0 ? 0 :
+            MathF.Ceiling(label.GetThemeFont("font").GetStringSize(label.Text,
+                HorizontalAlignment.Left, -1, label.GetThemeFontSize("font_size")).X) + 2;
+        float game = rows.Max(r => Measure(r.Game));
+        float mod = rows.Max(r => Measure(r.Mod));
+        float host = rows.Max(r => Measure(r.Host));
+        float protocol = rows.Max(r => Measure(r.Protocol));
+        float count = rows.Max(r => Measure(r.Count));
+        float resume = rows.Max(r => Measure(r.Resume));
+        float gap = rows[0].Row.GetThemeConstant("separation");
+        // Reserve the icon and its actual inner gap, even on rows without a saved run.
+        var group = (HBoxContainer)rows[0].Count.GetParent();
+        float players = group.GetChild<Control>(0).GetCombinedMinimumSize().X
+            + group.GetThemeConstant("separation") + count;
+        float available = Math.Max(1, width - players - resume - gap * (resume > 0 ? 5 : 4));
+        // Long preview versions share a budget on narrow screens. The other columns
+        // absorb surplus width, or yield space in proportion to their measured text.
+        float versionScale = Math.Min(1, available * 0.65f / (game + mod));
+        game *= versionScale;
+        mod *= versionScale;
+        float remaining = available - game - mod;
+        float hostWidth = remaining >= host + protocol
+            ? host + (remaining - host - protocol) / 3
+            : remaining * Math.Clamp(host / (host + protocol), 0.3f, 0.65f);
+        foreach (var r in rows)
+        {
+            r.Count.CustomMinimumSize = new Vector2(count, 0);
+            r.Resume.Visible = resume > 0;
+            r.Resume.CustomMinimumSize = new Vector2(resume, 0);
+            r.Host.SizeFlagsStretchRatio = hostWidth;
+            r.Game.SizeFlagsStretchRatio = game;
+            r.Mod.SizeFlagsStretchRatio = mod;
+            r.Protocol.SizeFlagsStretchRatio = remaining - hostWidth;
+        }
+    }
+
+    private RoomMetaColumns BuildRoomMetaRow(LobbyRoomSummary room)
+    {
+        HBoxContainer row = new() { Name = "RoomMeta", SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        row.AddThemeConstantOverride("separation", 10);
+        row.Resized += QueueRoomColumnLayout;
+        Label Column(string name, string text)
+        {
+            Label label = CreateMetaLabel(text);
+            label.Name = name;
+            label.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+            label.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+            row.AddChild(label);
+            return label;
+        }
+        Label host = Column("Host", $"HOST: {room.HostPlayerName}");
+        Label game = Column("Game", $"GAME: {room.Version}");
+        Label mod = Column("Mod", $"MOD: {room.ModVersion}");
+        Label protocol = Column("Protocol", $"协议: {BuildRoomProtocolSummary(room)}");
 
         HBoxContainer playerGroup = new()
         {
             SizeFlagsVertical = SizeFlags.ShrinkCenter
         };
         playerGroup.AddThemeConstantOverride("separation", 4);
-        row.AddChild(playerGroup);
 
         GlyphIcon peopleIcon = new()
         {
@@ -3986,8 +4278,22 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             CustomMinimumSize = new Vector2(16f, 16f)
         };
         playerGroup.AddChild(peopleIcon);
-        playerGroup.AddChild(CreateMetaLabel($"{room.CurrentPlayers}/{room.MaxPlayers}"));
-        return row;
+        Label playerCount = CreateMetaLabel($"{room.CurrentPlayers}/{room.MaxPlayers}");
+        playerCount.HorizontalAlignment = HorizontalAlignment.Right;
+        playerGroup.Name = "Players";
+        playerGroup.AddChild(playerCount);
+        Label resume = CreateMetaLabel(string.Empty);
+        resume.Name = "Resume";
+        resume.HorizontalAlignment = HorizontalAlignment.Right;
+        row.AddChild(resume);
+        row.AddChild(playerGroup);
+        if (room.SavedRun != null)
+        {
+            int slots = GetAvailableSavedRunSlots(room).Count;
+            resume.Text = slots > 0 ? $"续局 · 可接管 {slots}" : "续局 · 暂无空位";
+            resume.AddThemeColorOverride("font_color", slots > 0 ? WarningColor : TextMutedColor);
+        }
+        return new RoomMetaColumns(row, host, game, mod, protocol, playerCount, resume);
     }
 
     private static string BuildRoomProtocolSummary(LobbyRoomSummary room)
@@ -4045,51 +4351,22 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return IsCompatRoomProfile(profile) ? "不支持 RitsuLib" : null;
     }
 
-    private Control CreateRoomCard(LobbyRoomSummary room, bool isSelected, bool isHostRoom)
+    private RoomCardView CreateRoomCard(LobbyRoomSummary room, bool isSelected, bool isHostRoom)
     {
         string? detailText = BuildRoomDetailLine(room, isHostRoom);
-        Color background = isSelected ? CardSelectedColor : CardColor;
-        Color border = isHostRoom
-            ? SuccessColor
-            : isSelected ? BorderStrongColor : BorderColor;
-
-        // Selected card: thicker border + much larger shadow for emphasis
-        int cardBorder = isSelected ? 3 : 2;
-        PanelContainer card;
-        if (Shape.Glass)
+        PanelContainer card = Shape.Glass
+            ? new PixelBorderPanel { Padding = 10, ShadowPixelOffset = 0, GlassHoverable = true }
+            : new PanelContainer();
+        card.ClipContents = false;
+        card.TooltipText = string.Join("\n", new[] { room.RoomName, room.HostPlayerName, BuildRoomProtocolSummary(room), detailText }
+            .Where(line => !string.IsNullOrWhiteSpace(line)));
+        StyleBoxFlat? normalStyle = null;
+        if (card is not PixelBorderPanel)
         {
-            // Frosted glass card; the selected one is lit with an accent→violet tint and a wide glow.
-            card = new PixelBorderPanel
-            {
-                BgColor = background,
-                PixelBorderColor = isSelected ? new Color(AccentBrightColor, 0.95f) : border,
-                PixelBorderWidth = cardBorder,
-                Padding = 16,
-                ShadowPixelOffset = 0,
-                GlassGlowSize = isSelected ? 14 : 6,
-                GlassGlow = isSelected ? new Color(AccentColor, 0.55f) : null,
-                GlassHighlight = isSelected ? 0.10f : 0.05f,
-                GlassInnerGlowSize = isSelected ? 18 : 10,
-                GlassTintBottom = isSelected ? new Color(AccentSecondaryColor, 0.34f) : null,
-                GlassHoverable = !isSelected,
-                ClipContents = false
-            };
-        }
-        else
-        {
-            PanelContainer flatCard = new() { ClipContents = false };
-            StyleBoxFlat normalStyle = CreatePixelStyle(background, border, borderWidth: cardBorder, padding: 16, shadowSize: isSelected ? 4 : 2);
-            flatCard.AddThemeStyleboxOverride("panel", normalStyle);
-            if (!isSelected)
-            {
-                // Hover feedback: tinted fill + strong border, no layout change.
-                Color hoverBg = LobbyTheme.IsDark ? new Color(HoverBgColor, 0.5f) : CardSelectedColor;
-                StyleBoxFlat hoverStyle = CreatePixelStyle(hoverBg, BorderStrongColor, borderWidth: cardBorder, padding: 16, shadowSize: 3);
-                flatCard.Connect(Control.SignalName.MouseEntered, Callable.From(() => flatCard.AddThemeStyleboxOverride("panel", hoverStyle)));
-                flatCard.Connect(Control.SignalName.MouseExited, Callable.From(() => flatCard.AddThemeStyleboxOverride("panel", normalStyle)));
-            }
-
-            card = flatCard;
+            Color hoverBg = LobbyTheme.IsDark ? new Color(HoverBgColor, 0.5f) : CardSelectedColor;
+            StyleBoxFlat hover = CreatePixelStyle(hoverBg, BorderStrongColor, borderWidth: 2, padding: 10, shadowSize: 3);
+            card.MouseEntered += () => { if (!isSelected) card.AddThemeStyleboxOverride("panel", hover); };
+            card.MouseExited += () => card.AddThemeStyleboxOverride("panel", normalStyle!);
         }
         card.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         card.SizeFlagsVertical = SizeFlags.ExpandFill;
@@ -4100,21 +4377,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         card.Name = $"RoomCard_{SanitizeNodeName(room.RoomId)}";
         card.SetMeta("room_id", room.RoomId);
 
-        string? joinDisabledReason = null;
-        bool canJoin = !isHostRoom && CanJoinRoom(room, out joinDisabledReason);
         Label accessibilityLabel = new()
         {
-            Name = "Label",
-            Text = LanConnectAccessibilityAnnouncements.BuildRoomCardAnnouncement(
-                room.RoomName,
-                room.HostPlayerName,
-                room.CurrentPlayers,
-                room.MaxPlayers,
-                room.RequiresPassword,
-                canJoin,
-                joinDisabledReason,
-                isSelected,
-                GetRoomGameModePill(room.GameMode).Text),
             TopLevel = true,
             CustomMinimumSize = Vector2.Zero,
             MouseFilter = MouseFilterEnum.Ignore,
@@ -4127,19 +4391,9 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ShrinkCenter
         };
-        body.AddThemeConstantOverride("separation", 6);
+        body.AddThemeConstantOverride("separation", 4);
         card.AddChild(body);
 
-        // ── Row 1: [name + tags](left) ... [PASS REQ](right) ──
-        //
-        // Godot HBox gotcha: Label with ClipText=true has minWidth=0,
-        // so SizeFlags.Fill collapses it.  Label with ExpandFill pushes
-        // everything to the far right.
-        //
-        // Solution: NO ClipText. Truncate the name string instead.
-        // Title uses SizeFlags.Fill → natural text width.
-        // leftGroup uses ExpandFill so extra space is absorbed there,
-        // keeping PASS REQ at the far right of topRow.
         HBoxContainer topRow = new()
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
@@ -4157,20 +4411,57 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         leftGroup.AddThemeConstantOverride("separation", 8);
         topRow.AddChild(leftGroup);
 
-        // Title: natural width, no ClipText, truncated at 24 chars
-        Label title = CreateTitleLabel(FormatRoomName(room.RoomName, 24), 20);
-        title.SizeFlagsHorizontal = SizeFlags.Fill;
+        Label title = CreateTitleLabel(room.RoomName, 20);
+        title.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+        title.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
         title.AutowrapMode = TextServer.AutowrapMode.Off;
         leftGroup.AddChild(title);
 
-        if (isSelected)
+        Control badge = CreateTagPill("SELECT", SelectBadgeBgColor, SelectBadgeBgColor, true);
+        leftGroup.AddChild(badge);
+
+        void ApplySelection(bool selected)
         {
-            leftGroup.AddChild(CreateTagPill("SELECT", SelectBadgeBgColor, SelectBadgeBgColor, true));
+            isSelected = selected;
+            badge.Visible = selected;
+            string? joinDisabledReason = null;
+            bool canJoin = !isHostRoom && CanJoinRoom(room, out joinDisabledReason);
+            accessibilityLabel.Text = LanConnectAccessibilityAnnouncements.BuildRoomCardAnnouncement(
+                room.RoomName,
+                room.HostPlayerName,
+                room.CurrentPlayers,
+                room.MaxPlayers,
+                room.RequiresPassword,
+                canJoin,
+                joinDisabledReason,
+                isSelected,
+                GetRoomGameModePill(room.GameMode).Text);
+            Color background = selected ? CardSelectedColor : CardColor;
+            Color border = isHostRoom ? SuccessColor : selected ? BorderStrongColor : BorderColor;
+            if (card is PixelBorderPanel glass)
+            {
+                glass.BgColor = background;
+                glass.PixelBorderColor = selected ? new Color(AccentBrightColor, 0.95f) : border;
+                glass.PixelBorderWidth = selected ? 3 : 2;
+                glass.GlassGlowSize = selected ? 14 : 6;
+                glass.GlassGlow = selected ? new Color(AccentColor, 0.55f) : null;
+                glass.GlassHighlight = selected ? 0.10f : 0.05f;
+                glass.GlassInnerGlowSize = selected ? 18 : 10;
+                glass.GlassTintBottom = selected ? new Color(AccentSecondaryColor, 0.34f) : null;
+                glass.RefreshGlass();
+            }
+            else
+            {
+                normalStyle = CreatePixelStyle(background, border, borderWidth: selected ? 3 : 2,
+                    padding: 10, shadowSize: selected ? 4 : 2);
+                card.AddThemeStyleboxOverride("panel", normalStyle);
+            }
         }
+        ApplySelection(isSelected);
 
         if (room.RequiresPassword)
         {
-            leftGroup.AddChild(CreateTagPillWithIcon("LOCKED", BorderColor, SecondaryColor));
+            leftGroup.AddChild(CreateTagPillWithIcon("需要密码", new Color(WarningColor, 0.45f), new Color(WarningColor, 0.12f)));
         }
 
         (string modeText, Color modeBorder, Color modeBackground) = GetRoomGameModePill(room.GameMode);
@@ -4189,34 +4480,31 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 : CreateTagPill(ritsuPresencePill, BorderColor, SecondaryColor, false));
         }
 
-        // PASS REQ: right-aligned, separate from tags
-        if (room.RequiresPassword)
+        if (isHostRoom || room.Status is "full" or "starting")
         {
-            Label passReq = CreateBodyLabel("PASS REQ");
-            passReq.SizeFlagsHorizontal = SizeFlags.ShrinkEnd;
-            passReq.AddThemeColorOverride("font_color", WarningColor);
-            passReq.AddThemeFontSizeOverride("font_size", 13);
-            topRow.AddChild(passReq);
+            var status = GetRoomPrimaryPill(room, isHostRoom);
+            topRow.AddChild(CreateSemanticTagPill(status.Text, status.Border));
+        }
+        else if (room.RelayState == "planned")
+        {
+            topRow.AddChild(CreateSemanticTagPill("等待中继", WarningColor));
         }
 
-        // ── Row 2: META ──
-        body.AddChild(BuildRoomMetaRow(room));
-
-        // ── Row 3: optional detail ──
-        if (!string.IsNullOrWhiteSpace(detailText))
-        {
-            Label detailLine = CreateBodyLabel(detailText);
-            detailLine.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-            detailLine.AddThemeFontSizeOverride("font_size", 13);
-            detailLine.AddThemeColorOverride("font_color", GetRoomDetailColor(room, isHostRoom));
-            body.AddChild(detailLine);
-        }
+        var columns = BuildRoomMetaRow(room);
+        body.AddChild(columns.Row);
 
         ApplyPassiveMouseFilterRecursive(card);
         card.MouseFilter = MouseFilterEnum.Stop;
         card.Connect(Control.SignalName.GuiInput, Callable.From<InputEvent>(inputEvent => OnRoomCardGuiInput(room, inputEvent)));
         card.Connect(Control.SignalName.FocusEntered, Callable.From(() => OnRoomCardFocused(room, card)));
-        return card;
+        return new RoomCardView(room, isHostRoom, LobbyTheme, card, columns, (next, selected) =>
+        {
+            bool countsChanged = room.CurrentPlayers != next.CurrentPlayers || room.MaxPlayers != next.MaxPlayers;
+            // Input callbacks must use the latest join data even when the card looks identical.
+            room = next;
+            if (countsChanged) columns.Count.Text = $"{room.CurrentPlayers}/{room.MaxPlayers}";
+            if (countsChanged || selected != isSelected) ApplySelection(selected);
+        });
     }
 
     private void OnRoomCardFocused(LobbyRoomSummary room, Control card)
@@ -4313,7 +4601,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private Control CreateTagPill(string text, Color border, Color background, bool isPrimary, Color? textColor = null)
     {
-        PanelContainer pill = CreateSurfacePanel(background, border, borderWidth: 2, padding: 7);
+        PanelContainer pill = CreateSurfacePanel(background, border, borderWidth: 2, padding: 5);
 
         Label label = CreateBodyLabel(text);
         label.AddThemeColorOverride("font_color", textColor ?? (isPrimary ? SelectBadgeFgColor : TextStrongColor));
@@ -4325,7 +4613,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     /// <summary>Tag pill with a lock icon (for LOCKED badge).</summary>
     private Control CreateTagPillWithIcon(string text, Color border, Color background)
     {
-        PanelContainer pill = CreateSurfacePanel(background, border, borderWidth: 2, padding: 7);
+        PanelContainer pill = CreateSurfacePanel(background, border, borderWidth: 2, padding: 5);
 
         HBoxContainer row = new();
         row.AddThemeConstantOverride("separation", 4);
@@ -4334,13 +4622,13 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         row.AddChild(new GlyphIcon
         {
             Kind = GlyphIconKind.Lock,
-            GlyphColor = TextStrongColor,
+            GlyphColor = WarningColor,
             CustomMinimumSize = new Vector2(12f, 12f),
             SizeFlagsVertical = SizeFlags.ShrinkCenter
         });
 
         Label label = CreateBodyLabel(text);
-        label.AddThemeColorOverride("font_color", TextStrongColor);
+        label.AddThemeColorOverride("font_color", WarningColor);
         label.AddThemeFontSizeOverride("font_size", 13);
         row.AddChild(label);
         return pill;
@@ -4412,7 +4700,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _selectedRoomId = room.RoomId;
         GD.Print($"sts2_lan_connect overlay: selected room roomId={room.RoomId}, roomName='{room.RoomName}'");
         RebuildRoomStage();
-        RefreshSelectedRoomDetails();
         UpdateActionButtons();
     }
 
@@ -5792,6 +6079,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         if (_refreshButton != null)
         {
             _refreshButton.Disabled = IsServerSwitchUiBusy;
+            UpdateSyncStatus();
         }
 
         if (_chooseDirectoryServerButton != null)
@@ -5845,15 +6133,17 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private void ToggleSettingsVisibility()
     {
-        if (_settingsSection == null || _settingsSeparator == null)
+        if (_settingsSection == null) return;
+        _settingsSection.Visible = !_settingsSection.Visible;
+        if (_settingsSection.Visible)
         {
-            return;
+            _toggleNetworkSettingsButton?.GrabFocus();
         }
-
-        bool nextVisible = !_settingsSection.Visible;
-        GD.Print($"sts2_lan_connect overlay: toggle settings -> {nextVisible}");
-        _settingsSection.Visible = nextVisible;
-        _settingsSeparator.Visible = nextVisible;
+        else
+        {
+            PersistSettings();
+            _settingsButton?.GrabFocus();
+        }
     }
 
     private void SetUnderlyingMenuVisible(bool visible)
@@ -5874,7 +6164,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     {
         bool refreshBusy = _refreshInFlight;
         bool actionBusy = _actionInFlight || _serverPickerOpen;
-        bool hasRunSave = SaveManager.Instance.HasMultiplayerRunSave;
+        bool hasRunSave = !_testMode && SaveManager.Instance.HasMultiplayerRunSave;
         bool hasActiveRoom = LanConnectLobbyRuntime.Instance?.HasActiveHostedRoom == true;
         bool hasLobbyEndpoint = HasAvailableLobbyEndpoint();
         LobbyRoomSummary? selectedRoom = GetSelectedRoom();
@@ -5941,30 +6231,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         UpdateServerOverrideButtons();
 
-        // Update structured action status rows
-        if (_actionCreateStatusDot != null && _actionCreateStatusValue != null)
-        {
-            bool createOk = createDisabledReason == null;
-            _actionCreateStatusDot.Color = createOk ? SuccessColor : DangerColor;
-            SetLabelText(_actionCreateStatusValue, createOk ? "OK" : "BLOCKED");
-            _actionCreateStatusValue.AddThemeColorOverride("font_color", createOk ? SuccessColor : DangerColor);
-        }
-
-        if (_actionJoinStatusDot != null && _actionJoinStatusValue != null)
-        {
-            bool joinOk = joinDisabledReason == null;
-            _actionJoinStatusDot.Color = joinOk ? SuccessColor : AccentColor;
-            SetLabelText(_actionJoinStatusValue, joinOk ? "OK" : "BLOCKED");
-            _actionJoinStatusValue.AddThemeColorOverride("font_color", joinOk ? SuccessColor : AccentColor);
-        }
-
-        if (_actionSyncStatusRow != null && _actionSyncStatusDot != null && _actionSyncStatusValue != null)
-        {
-            _actionSyncStatusRow.Visible = refreshBusy;
-            _actionSyncStatusDot.Color = AccentColor;
-            SetLabelText(_actionSyncStatusValue, "SYNCING...");
-            _actionSyncStatusValue.AddThemeColorOverride("font_color", TextMutedColor);
-        }
+        UpdateAvailabilityIcon(_createStatus, createDisabledReason);
+        UpdateAvailabilityIcon(_joinStatus, joinDisabledReason);
 
         string actionState = $"refresh={refreshBusy};action={actionBusy};hasRunSave={hasRunSave};hasActiveRoom={hasActiveRoom};hasLobbyEndpoint={hasLobbyEndpoint};rooms={_rooms.Count};selected={(selectedRoom == null ? "<none>" : selectedRoom.RoomId)};create={(createDisabledReason ?? "enabled")};join={(joinDisabledReason ?? "enabled")}";
         if (_lastActionDebugState != actionState)
@@ -5995,9 +6263,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _showPublicRooms = true;
         _showLockedRooms = true;
         _joinableOnlyFilter = false;
-        _showStandardMode = true;
-        _showDailyMode = true;
-        _showCustomMode = true;
+        _selectedModes.Clear();
+        _selectedVersions.Clear();
         ClearRoomSearch();
         UpdateRoomFilterButtons();
     }
@@ -6585,6 +6852,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             || _resumeSlotDialogContainer?.Visible == true
             || _inviteConfirmDialogContainer?.Visible == true
             || _filterDialogContainer?.Visible == true
+            || _settingsSection?.Visible == true
             || _progressDialogContainer?.Visible == true;
     }
 
@@ -7105,7 +7373,9 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 continue;
             }
 
-            if (!RoomMatchesGameModeFilter(room))
+            if ((_selectedModes.Count > 0 && !_selectedModes.Contains(
+                    string.IsNullOrWhiteSpace(room.GameMode) ? "standard" : room.GameMode.Trim()))
+                || (_selectedVersions.Count > 0 && !_selectedVersions.Contains(VersionKey(room.Version))))
             {
                 continue;
             }
@@ -7135,16 +7405,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
 
         return !_joinableOnlyFilter || CanDisplayAsJoinable(room);
-    }
-
-    private bool RoomMatchesGameModeFilter(LobbyRoomSummary room)
-    {
-        return room.GameMode.Trim().ToLowerInvariant() switch
-        {
-            "daily" => _showDailyMode,
-            "custom" => _showCustomMode,
-            _ => _showStandardMode
-        };
     }
 
     private bool CanDisplayAsJoinable(LobbyRoomSummary room)
@@ -7185,7 +7445,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return true;
     }
 
-    private static bool AreRoomCardsVisuallyEquivalent(LobbyRoomSummary left, LobbyRoomSummary right)
+    private static bool AreRoomCardsVisuallyEquivalent(LobbyRoomSummary left, LobbyRoomSummary right, bool ignoreCounts = false)
     {
         return string.Equals(left.RoomId, right.RoomId, StringComparison.Ordinal)
                && string.Equals(left.RoomName, right.RoomName, StringComparison.Ordinal)
@@ -7193,8 +7453,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                && left.RequiresPassword == right.RequiresPassword
                && string.Equals(left.Status, right.Status, StringComparison.Ordinal)
                && string.Equals(left.GameMode, right.GameMode, StringComparison.Ordinal)
-               && left.CurrentPlayers == right.CurrentPlayers
-               && left.MaxPlayers == right.MaxPlayers
+               && (ignoreCounts || (left.CurrentPlayers == right.CurrentPlayers && left.MaxPlayers == right.MaxPlayers))
                && string.Equals(left.Version, right.Version, StringComparison.Ordinal)
                && string.Equals(left.ModVersion, right.ModVersion, StringComparison.Ordinal)
                && string.Equals(left.ProtocolProfile, right.ProtocolProfile, StringComparison.Ordinal)
@@ -7262,8 +7521,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private List<LobbyRoomSummary> GetVisibleRooms(List<LobbyRoomSummary> filteredRooms)
     {
         ClampCurrentPage(filteredRooms.Count);
-        int startIndex = _currentPageIndex * LanConnectConstants.LobbyRoomsPerPage;
-        int count = Math.Min(LanConnectConstants.LobbyRoomsPerPage, Math.Max(0, filteredRooms.Count - startIndex));
+        int startIndex = _currentPageIndex * _roomsPerPage;
+        int count = Math.Min(_roomsPerPage, Math.Max(0, filteredRooms.Count - startIndex));
         if (count <= 0)
         {
             return new List<LobbyRoomSummary>();
@@ -7280,11 +7539,11 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             : Math.Clamp(_currentPageIndex, 0, totalPages - 1);
     }
 
-    private static int GetTotalPages(int itemCount)
+    private int GetTotalPages(int itemCount)
     {
         return itemCount <= 0
             ? 0
-            : (itemCount + LanConnectConstants.LobbyRoomsPerPage - 1) / LanConnectConstants.LobbyRoomsPerPage;
+            : (itemCount + _roomsPerPage - 1) / _roomsPerPage;
     }
 
     private string DescribeJoinFailure(LobbyServiceException ex)
@@ -7325,40 +7584,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         };
     }
 
-    private void OnRoomFilterMenuIdPressed(long id)
-    {
-        switch ((int)id)
-        {
-            case FilterPublicId:
-                _showPublicRooms = !_showPublicRooms;
-                break;
-            case FilterLockedId:
-                _showLockedRooms = !_showLockedRooms;
-                break;
-            case FilterJoinableId:
-                _joinableOnlyFilter = !_joinableOnlyFilter;
-                break;
-            case FilterModeStandardId:
-                _showStandardMode = !_showStandardMode;
-                break;
-            case FilterModeDailyId:
-                _showDailyMode = !_showDailyMode;
-                break;
-            case FilterModeCustomId:
-                _showCustomMode = !_showCustomMode;
-                break;
-            default:
-                return;
-        }
-
-        UpdateRoomFilterButtons();
-        ApplyRoomFilterState($"menu_{id}");
-    }
-
     private void ApplyRoomFilterState(string source)
     {
         GD.Print(
-            $"sts2_lan_connect overlay: room filters -> source={source};public={_showPublicRooms};locked={_showLockedRooms};joinableOnly={_joinableOnlyFilter};standard={_showStandardMode};daily={_showDailyMode};custom={_showCustomMode};query='{_roomSearchQuery}'");
+            $"sts2_lan_connect overlay: room filters -> source={source};public={_showPublicRooms};locked={_showLockedRooms};joinableOnly={_joinableOnlyFilter};modes={_selectedModes.Count};versions={_selectedVersions.Count};query='{_roomSearchQuery}'");
         _currentPageIndex = 0;
         ResetRoomListTouchTracking();
         ResetRoomListScroll();
@@ -7372,9 +7601,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                || !_showPublicRooms
                || !_showLockedRooms
                || _joinableOnlyFilter
-               || !_showStandardMode
-               || !_showDailyMode
-               || !_showCustomMode;
+               || _selectedModes.Count > 0
+               || _selectedVersions.Count > 0;
     }
 
     private string DescribeRoomFilterState()
@@ -7399,38 +7627,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             filters.Add("可加入");
         }
 
-        if (_showStandardMode && !_showDailyMode && !_showCustomMode)
-        {
-            filters.Add("标准模式");
-        }
-        else if (!_showStandardMode && _showDailyMode && !_showCustomMode)
-        {
-            filters.Add("多人每日挑战");
-        }
-        else if (!_showStandardMode && !_showDailyMode && _showCustomMode)
-        {
-            filters.Add("自定义模式");
-        }
-        else if (!_showStandardMode || !_showDailyMode || !_showCustomMode)
-        {
-            List<string> modes = new();
-            if (_showStandardMode)
-            {
-                modes.Add("标准");
-            }
-
-            if (_showDailyMode)
-            {
-                modes.Add("挑战");
-            }
-
-            if (_showCustomMode)
-            {
-                modes.Add("自定义");
-            }
-
-            filters.Add(modes.Count == 0 ? "无游戏模式" : $"模式：{string.Join("/", modes)}");
-        }
+        if (_selectedModes.Count > 0)
+            filters.Add("模式：" + string.Join("/", FilterModes.Where(m => _selectedModes.Contains(m.Key)).Select(m => m.Label)));
+        if (_selectedVersions.Count > 0)
+            filters.Add("版本：" + string.Join("/", _selectedVersions.Select(VersionCaption)));
 
         if (!string.IsNullOrWhiteSpace(_roomSearchQuery))
         {
@@ -7644,6 +7844,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private static void AttachActionButtonContent(Button button, GlyphIconKind iconKind, string text, Color iconColor)
     {
+        button.CustomMinimumSize = new Vector2(0, 44);
         CenterContainer center = new()
         {
             MouseFilter = MouseFilterEnum.Ignore
@@ -7658,20 +7859,20 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             SizeFlagsHorizontal = SizeFlags.ShrinkCenter,
             SizeFlagsVertical = SizeFlags.ShrinkCenter
         };
-        row.AddThemeConstantOverride("separation", 10);
+        row.AddThemeConstantOverride("separation", 5);
         center.AddChild(row);
 
         row.AddChild(new GlyphIcon
         {
-            Kind = iconKind,
+            Name = "ActionIcon", Kind = iconKind,
             GlyphColor = iconColor,
-            CustomMinimumSize = new Vector2(18f, 18f),
+            CustomMinimumSize = new Vector2(16f, 16f),
             SizeFlagsVertical = SizeFlags.ShrinkCenter
         });
 
         Label label = CreateBodyLabel(text);
         label.Name = "ButtonLabel";
-        label.AddThemeFontSizeOverride("font_size", 16);
+        label.AddThemeFontSizeOverride("font_size", 15);
         label.AddThemeColorOverride("font_color", iconColor);
         row.AddChild(label);
     }
@@ -8274,24 +8475,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     {
         if (_roomFilterMenuButton != null)
         {
-            ApplyInlineButtonStyle(_roomFilterMenuButton, HasRoomSearchOrFilter());
+            ApplyFilterChipStyle(_roomFilterMenuButton, HasRoomSearchOrFilter());
             _roomFilterMenuButton.TooltipText = UiText($"当前筛选：{DescribeRoomFilterState()}");
         }
 
-        // Sync toggle buttons in the filter dialog if it's open
-        if (_filterDialogContainer is { Visible: true })
-        {
-            SyncFilterDialogButtons();
-        }
-    }
-
-    private static void SyncPopupCheckState(PopupMenu popup, int id, bool isChecked)
-    {
-        int itemIndex = popup.GetItemIndex(id);
-        if (itemIndex >= 0)
-        {
-            popup.SetItemChecked(itemIndex, isChecked);
-        }
     }
 
     private static void ApplySearchInputStyle(LineEdit input)
@@ -8375,53 +8562,46 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         button.AddThemeFontSizeOverride("font_size", 17);
     }
 
-    private static (ColorRect Dot, Label Value) BuildActionStatusRow(VBoxContainer parent, string keyText)
+    private static GlyphIcon AddActionStatus(HBoxContainer parent, string name, string caption)
     {
-        HBoxContainer row = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        row.AddThemeConstantOverride("separation", 6);
-        parent.AddChild(row);
-
-        ColorRect dot = new()
+        HBoxContainer cell = new()
         {
-            Color = SuccessColor,
-            CustomMinimumSize = new Vector2(6f, 6f),
-            SizeFlagsVertical = SizeFlags.ShrinkCenter
+            Name = name, Alignment = BoxContainer.AlignmentMode.Center,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Stop
         };
-        row.AddChild(dot);
-
-        Label key = CreateBodyLabel(keyText);
-        key.AddThemeColorOverride("font_color", TextMutedColor);
-        key.AddThemeFontSizeOverride("font_size", 12);
-        row.AddChild(key);
-
-        Label value = CreateBodyLabel("OK");
-        value.AddThemeColorOverride("font_color", SuccessColor);
-        value.AddThemeFontSizeOverride("font_size", 12);
-        row.AddChild(value);
-
-        return (dot, value);
+        cell.AddThemeConstantOverride("separation", 5);
+        parent.AddChild(cell);
+        GlyphIcon icon = new()
+        {
+            Name = "StatusIcon", Kind = GlyphIconKind.InfoCircle, GlyphColor = TextMutedColor,
+            CustomMinimumSize = new Vector2(15, 15), SizeFlagsVertical = SizeFlags.ShrinkCenter
+        };
+        cell.AddChild(icon);
+        Label label = CreateBodyLabel(caption);
+        label.AutowrapMode = TextServer.AutowrapMode.Off;
+        label.MouseFilter = MouseFilterEnum.Ignore;
+        label.AddThemeFontSizeOverride("font_size", 13);
+        label.AddThemeColorOverride("font_color", TextMutedColor);
+        cell.AddChild(label);
+        return icon;
     }
 
-    private static (ColorRect Dot, Label Value, HBoxContainer Row) BuildActionStatusRowWithContainer(VBoxContainer parent, string keyText)
+    private static void UpdateAvailabilityIcon(GlyphIcon? icon, string? reason)
     {
-        HBoxContainer row = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        row.AddThemeConstantOverride("separation", 6);
-        parent.AddChild(row);
+        icon?.SetStatus(reason == null ? GlyphIconKind.Check : GlyphIconKind.Lock,
+            reason == null ? SuccessColor : WarningColor, reason ?? "可用");
+    }
 
-        ColorRect dot = new()
-        {
-            Color = AccentColor,
-            CustomMinimumSize = new Vector2(6f, 6f),
-            SizeFlagsVertical = SizeFlags.ShrinkCenter
-        };
-        row.AddChild(dot);
-
-        Label value = CreateBodyLabel("SYNCING...");
-        value.AddThemeColorOverride("font_color", TextMutedColor);
-        value.AddThemeFontSizeOverride("font_size", 12);
-        row.AddChild(value);
-
-        return (dot, value, row);
+    private void UpdateSyncStatus()
+    {
+        if (_refreshInFlight)
+            _syncStatus?.SetStatus(GlyphIconKind.Refresh, AccentColor, "正在同步房间列表");
+        else if (_consecutiveRefreshFailures > 0)
+            _syncStatus?.SetStatus(GlyphIconKind.XClose, DangerColor, "房间列表同步失败");
+        else if (_hasSyncedRooms)
+            _syncStatus?.SetStatus(GlyphIconKind.Check, SuccessColor, "房间列表已同步");
+        else
+            _syncStatus?.SetStatus(GlyphIconKind.InfoCircle, TextMutedColor, "等待首次同步");
     }
 
     private Label CreateMetricStatusRow(VBoxContainer parent, string labelText, string valueText)
@@ -8539,9 +8719,23 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         // Render resolution: 4x the 24px viewbox for crisp rendering at all display sizes.
         private const int SvgRenderSize = 96;
 
-        public GlyphIconKind Kind { get; init; }
+        public GlyphIconKind Kind { get; set; }
 
-        public Color GlyphColor { get; init; } = Colors.White;
+        public Color GlyphColor { get; set; } = Colors.White;
+
+        public void SetStatus(GlyphIconKind kind, Color color, string description)
+        {
+            Control cell = GetParent<Control>();
+            if (cell.TooltipText != description)
+            {
+                cell.TooltipText = description;
+                cell.AccessibilityDescription = description;
+            }
+            if (Kind == kind && GlyphColor == color) return;
+            Kind = kind;
+            GlyphColor = color;
+            QueueRedraw();
+        }
 
         public float StrokeWidth { get; init; } = 2f;
 

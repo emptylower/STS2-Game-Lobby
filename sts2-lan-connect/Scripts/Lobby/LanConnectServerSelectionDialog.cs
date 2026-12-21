@@ -38,6 +38,10 @@ public partial class LanConnectServerSelectionDialog : Control
     private static Color DangerColor => LanConnectLobbyThemes.Current.Palette.Danger;
     private static Color PrimaryFgColor => LanConnectLobbyThemes.Current.Palette.PrimaryFg;
 
+    private sealed record ServerRow(Button Card, Action<ServerListEntry> Update);
+    private readonly Dictionary<string, ServerRow> _rows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _names = new(StringComparer.OrdinalIgnoreCase);
+    private Label? _empty;
     private VBoxContainer? _list;
     private ScrollContainer? _listScroll;
     private LineEdit? _manualInput;
@@ -296,6 +300,7 @@ public partial class LanConnectServerSelectionDialog : Control
         ApplyButtonStyle(resetButton, primary: false, danger: false);
         resetButton.Pressed += () =>
         {
+            _names.Clear();
             LanConnectKnownPeersCache.Reset();
             _ = RefreshAsync();
         };
@@ -321,7 +326,7 @@ public partial class LanConnectServerSelectionDialog : Control
                 return;
             }
 
-            Render(refreshGeneration, resort: true);
+            Render(refreshGeneration, resort: _rows.Count == 0);
             SetRefreshStatus(enrichmentPending: true);
 
             Task cfDiscoveryTask = EnrichWithCloudflareResultsAsync(refreshGeneration, refreshToken);
@@ -341,6 +346,7 @@ public partial class LanConnectServerSelectionDialog : Control
             List<ServerListEntry> finalOrder = Render(refreshGeneration, resort: true);
             Log.Info(LanConnectServerPickerLogLines.OrderSnapshot(_dialogId, refreshGeneration, finalOrder));
             SetRefreshStatus(enrichmentPending: false);
+            SaveNames();
             Log.Info(LanConnectServerPickerLogLines.Refresh(_dialogId, refreshGeneration, "completed"));
         }
         catch (OperationCanceledException)
@@ -405,15 +411,21 @@ public partial class LanConnectServerSelectionDialog : Control
 
     private async Task EnrichVisibleEntriesAsync(int refreshGeneration, CancellationToken refreshToken, System.Collections.Generic.IEnumerable<ServerListEntry> entries)
     {
-        await LanConnectServerListBootstrap.PingAllAsync(entries, refreshToken);
-        if (!CanApplyRefresh(refreshGeneration, refreshToken))
+        await LanConnectServerListBootstrap.PingAllAsync(entries, refreshToken, entry =>
         {
-            LogCanceledOnce(refreshGeneration);
-            return;
-        }
+            if (!CanApplyRefresh(refreshGeneration, refreshToken)) return;
+            string address = LanConnectServerListBootstrap.NormalizeAddress(entry.Address);
+            if (!string.IsNullOrWhiteSpace(entry.DisplayName)) _names[address] = entry.DisplayName;
+            if (_rows.TryGetValue(address, out var row)) row.Update(entry);
+            if (entry.Enriched) SetRefreshStatus(enrichmentPending: true);
+        });
+    }
 
-        Render(refreshGeneration, resort: false);
-        SetRefreshStatus(enrichmentPending: true);
+    private void SaveNames()
+    {
+        try { LanConnectKnownPeersCache.RememberNames(_names); }
+        catch (Exception ex) { Log.Warn($"Server name cache unavailable: {ex.Message}"); }
+        _names.Clear();
     }
 
     // Records the `canceled` state line at most once per refresh round. The
@@ -456,6 +468,7 @@ public partial class LanConnectServerSelectionDialog : Control
         {
         }
 
+        SaveNames();
         _refreshCts.Dispose();
         _refreshCts = null;
     }
@@ -475,9 +488,13 @@ public partial class LanConnectServerSelectionDialog : Control
             return;
         }
 
+        int finished = _entries.Count(e => e.Enriched);
+        int reachable = _entries.Count(e => e.ProbeState == ServerProbeState.Reachable);
         _statusLabel.Text = enrichmentPending
-            ? $"已显示 {_entries.Count} 个候选服务器，正在补充延迟和房间信息..."
-            : $"共 {_entries.Count} 个候选服务器";
+            ? finished < _entries.Count
+                ? $"已检测 {finished}/{_entries.Count}　·　可连接 {reachable}　·　可直接选择服务器"
+                : $"已检测 {finished}　·　正在查找更多服务器…"
+            : $"共 {_entries.Count} 个服务器　·　可连接 {reachable}";
     }
 
     private List<ServerListEntry> Render(int refreshGeneration, bool resort)
@@ -495,16 +512,34 @@ public partial class LanConnectServerSelectionDialog : Control
 
         if (_list != null)
         {
-            foreach (var child in _list.GetChildren()) child.QueueFree();
-
-            bool any = false;
-            foreach (var e in ordered)
+            var keep = _displayOrder.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (string old in _rows.Keys.Where(key => !keep.Contains(key)).ToArray())
             {
-                any = true;
-                _list.AddChild(BuildServerRow(e));
+                var card = _rows[old].Card;
+                _list.RemoveChild(card);
+                card.QueueFree();
+                _rows.Remove(old);
             }
-
-            if (!any)
+            if (_empty != null && ordered.Count > 0)
+            {
+                _list.RemoveChild(_empty);
+                _empty.QueueFree();
+                _empty = null;
+            }
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var entry = ordered[i];
+                string address = _displayOrder[i];
+                if (!_rows.TryGetValue(address, out var row))
+                {
+                    row = BuildServerRow(entry);
+                    _rows.Add(address, row);
+                    _list.AddChild(row.Card);
+                }
+                else row.Update(entry);
+                if (row.Card.GetIndex() != i) _list.MoveChild(row.Card, i);
+            }
+            if (ordered.Count == 0 && _empty == null)
             {
                 var empty = new Label { Text = "暂无可用服务器，可手动输入或重置缓存重试。" };
                 empty.AddThemeColorOverride("font_color", TextMutedColor);
@@ -512,6 +547,7 @@ public partial class LanConnectServerSelectionDialog : Control
                 empty.CustomMinimumSize = new Vector2(0f, 60f);
                 empty.HorizontalAlignment = HorizontalAlignment.Center;
                 empty.VerticalAlignment = VerticalAlignment.Center;
+                _empty = empty;
                 _list.AddChild(empty);
             }
         }
@@ -519,7 +555,7 @@ public partial class LanConnectServerSelectionDialog : Control
         return ordered;
     }
 
-    private Control BuildServerRow(ServerListEntry e)
+    private ServerRow BuildServerRow(ServerListEntry e)
     {
         // Card layout mirrors the in-lobby overlay's directory dialog
         // (LanConnectLobbyOverlay.BuildDirectoryServerCard) so the picker
@@ -527,36 +563,10 @@ public partial class LanConnectServerSelectionDialog : Control
         // Two rows: name + latency on top, room count + build/create-room
         // guard on the bottom. Tooltip exposes the full address plus the
         // live bandwidth/utilization snapshot.
-        bool blocked = string.Equals(e.CreateRoomGuardStatus, "block", StringComparison.OrdinalIgnoreCase);
-        string guardText = e.CreateRoomGuardApplies
-            ? blocked ? "建房暂停" : "可以建房"
-            : "—";
-        string rttText = e.PingMs.HasValue ? $"{e.PingMs.Value} ms" : "—";
-        Color rttColor = !e.PingMs.HasValue
-            ? TextMutedColor
-            : e.PingMs.Value < 80 ? SuccessColor
-            : e.PingMs.Value < 250 ? AccentColor
-            : DangerColor;
-        string roomsText = e.Rooms.HasValue ? $"房间 {e.Rooms.Value}" : "房间 —";
-
-        string utilization = e.BandwidthUtilizationRatio.HasValue
-            ? $"{(e.BandwidthUtilizationRatio.Value * 100):0.0}%"
-            : "未计算";
-        string bandwidth = e.CurrentBandwidthMbps.HasValue || e.ResolvedCapacityMbps.HasValue || e.BandwidthCapacityMbps.HasValue
-            ? $"{FormatMbps(e.CurrentBandwidthMbps)} / {FormatMbps(e.ResolvedCapacityMbps ?? e.BandwidthCapacityMbps)}"
-            : "未上报";
-
-        string tooltip = $"{e.Address}\n来源：{e.Source}\nMOD 同步：{(e.SupportsModSyncV051Plus ? "支持 0.5.1+" : "未声明")}\n利用率：{utilization}\n带宽：{bandwidth}\n服务端版本：{e.Version.Display}";
-        if (e.Version.IsTooOldForThisClient)
-        {
-            tooltip += "\n该服务器的 lobby-service 低于 0.6.0，当前客户端无法在此创建或加入房间。";
-        }
-
         var card = new Button
         {
             CustomMinimumSize = new Vector2(0f, 92f),
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            TooltipText = tooltip,
             Text = string.Empty,
         };
         ApplyServerCardStyle(card);
@@ -589,7 +599,7 @@ public partial class LanConnectServerSelectionDialog : Control
 
         var nameLabel = new Label
         {
-            Text = string.IsNullOrWhiteSpace(e.DisplayName) ? e.Address : e.DisplayName!,
+            Name = "ServerName",
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             MouseFilter = MouseFilterEnum.Ignore,
             ClipText = true,
@@ -605,13 +615,12 @@ public partial class LanConnectServerSelectionDialog : Control
 
         var rttLabel = new Label
         {
-            Text = rttText,
+            Name = "Latency",
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
             CustomMinimumSize = new Vector2(80f, 0f),
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        rttLabel.AddThemeColorOverride("font_color", rttColor);
         rttLabel.AddThemeFontSizeOverride("font_size", 20);
         topRow.AddChild(rttLabel);
 
@@ -625,7 +634,7 @@ public partial class LanConnectServerSelectionDialog : Control
 
         var roomsLabel = new Label
         {
-            Text = roomsText,
+            Name = "Rooms",
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             MouseFilter = MouseFilterEnum.Ignore,
         };
@@ -633,37 +642,82 @@ public partial class LanConnectServerSelectionDialog : Control
         roomsLabel.AddThemeFontSizeOverride("font_size", 14);
         bottomRow.AddChild(roomsLabel);
 
-        if (e.SupportsModSyncV051Plus)
-        {
-            bottomRow.AddChild(CreateServerBadge(
-                "ModSyncSupportBadge",
-                "支持 0.5.1+ MOD 同步",
-                SuccessColor));
-        }
-
-        if (e.Version.IsTooOldForThisClient)
-        {
-            bottomRow.AddChild(CreateServerBadge(
-                "ServiceTooOldBadge",
-                "服务端版本过旧",
-                DangerColor));
-        }
+        Label? syncBadge = null;
+        Label? oldBadge = null;
 
         var guardLabel = new Label
         {
-            Text = guardText,
+            Name = "Guard",
             HorizontalAlignment = HorizontalAlignment.Right,
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        Color guardColor = !e.CreateRoomGuardApplies ? TextMutedColor : blocked ? DangerColor : SuccessColor;
-        guardLabel.AddThemeColorOverride("font_color", guardColor);
         guardLabel.AddThemeFontSizeOverride("font_size", 14);
         bottomRow.AddChild(guardLabel);
 
-        return card;
+        void Update(ServerListEntry e)
+        {
+            bool blocked = string.Equals(e.CreateRoomGuardStatus, "block", StringComparison.OrdinalIgnoreCase);
+            string guardText = e.CreateRoomGuardApplies
+                ? blocked ? "建房暂停" : "可以建房"
+                : "—";
+            string rttText = e.PingMs.HasValue ? $"{e.PingMs.Value} ms" : e.ProbeState == ServerProbeState.Unreachable ? "未响应" : "检测中";
+            Color rttColor = !e.PingMs.HasValue
+                ? TextMutedColor
+                : e.PingMs.Value < 80 ? SuccessColor
+                : e.PingMs.Value < 250 ? AccentColor
+                : DangerColor;
+            string roomsText = e.Rooms.HasValue ? $"房间 {e.Rooms.Value}" : "房间 —";
+
+            string utilization = e.BandwidthUtilizationRatio.HasValue
+                ? $"{(e.BandwidthUtilizationRatio.Value * 100):0.0}%"
+                : "未计算";
+            string bandwidth = e.CurrentBandwidthMbps.HasValue || e.ResolvedCapacityMbps.HasValue || e.BandwidthCapacityMbps.HasValue
+                ? $"{FormatMbps(e.CurrentBandwidthMbps)} / {FormatMbps(e.ResolvedCapacityMbps ?? e.BandwidthCapacityMbps)}"
+                : "未上报";
+
+            string tooltip = $"{e.Address}\n来源：{e.Source}\nMOD 同步：{(e.SupportsModSyncV051Plus ? "支持 0.5.1+" : "未声明")}\n利用率：{utilization}\n带宽：{bandwidth}\n服务端版本：{e.Version.Display}";
+            if (e.Version.IsTooOldForThisClient)
+            {
+                tooltip += "\n该服务器的 lobby-service 低于 0.6.0，当前客户端无法在此创建或加入房间。";
+            }
+
+            card.TooltipText = tooltip;
+            nameLabel.Text = string.IsNullOrWhiteSpace(e.DisplayName) ? e.Address : e.DisplayName;
+            rttLabel.Text = rttText;
+            if (rttLabel.GetThemeColor("font_color") != rttColor)
+                rttLabel.AddThemeColorOverride("font_color", rttColor);
+            roomsLabel.Text = roomsText;
+            guardLabel.Text = guardText;
+            Color guardColor = !e.CreateRoomGuardApplies ? TextMutedColor : blocked ? DangerColor : SuccessColor;
+            if (guardLabel.GetThemeColor("font_color") != guardColor)
+                guardLabel.AddThemeColorOverride("font_color", guardColor);
+            if (syncBadge == null && e.SupportsModSyncV051Plus)
+            {
+                syncBadge = CreateServerBadge("ModSyncSupportBadge", "支持 0.5.1+ MOD 同步", SuccessColor);
+                bottomRow.AddChild(syncBadge);
+                bottomRow.MoveChild(syncBadge, 1);
+            }
+            if (oldBadge == null && e.Version.IsTooOldForThisClient)
+            {
+                oldBadge = CreateServerBadge("ServiceTooOldBadge", "服务端版本过旧", DangerColor);
+                bottomRow.AddChild(oldBadge);
+                bottomRow.MoveChild(oldBadge, guardLabel.GetIndex());
+            }
+            if (syncBadge != null) syncBadge.Visible = e.SupportsModSyncV051Plus;
+            if (oldBadge != null) oldBadge.Visible = e.Version.IsTooOldForThisClient;
+        }
+
+        Update(e);
+        return new ServerRow(card, Update);
     }
 
-    internal Control BuildServerRowForTests(ServerListEntry entry) => BuildServerRow(entry);
+    internal (Control Card, Action<ServerListEntry> Update) CreateLiveRowForTests(ServerListEntry entry)
+    {
+        var row = BuildServerRow(entry);
+        return (row.Card, row.Update);
+    }
+
+    internal Control BuildServerRowForTests(ServerListEntry entry) => BuildServerRow(entry).Card;
 
     private static Label CreateServerBadge(string name, string text, Color color)
     {
