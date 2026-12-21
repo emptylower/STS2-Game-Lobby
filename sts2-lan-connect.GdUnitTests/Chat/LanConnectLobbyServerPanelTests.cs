@@ -11,6 +11,59 @@ public sealed class LanConnectLobbyServerPanelTests
 {
     private const string BundledDefaultServer = "https://bundled-default.example";
 
+    [TestCase(1666, 1042)]
+    [TestCase(844, 390)]
+    public async Task Filters_combine_modes_and_game_versions_and_reset(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        string[] modes = ["standard", "blitz", "dread", "custom", "daily"];
+        var rooms = Enumerable.Range(1, 5).Select(Sample).ToArray();
+        for (int i = 0; i < modes.Length; i++) rooms[i].GameMode = modes[i];
+        rooms[1].Version = "0.115.0";
+        rooms[2].Version = "v0.114.0";
+        rooms[3].Version = "v0.115.0-preview";
+        rooms[4].Version = "v0.99.0";
+        overlay.ApplyRoomSnapshot(rooms, true);
+        void Click(string name) => overlay.FindChild(name, true, false).EmitSignal(Button.SignalName.Pressed);
+        Click("OpenRoomFilters");
+        for (int i = 0; i < 5; i++) await fixture.Runner.AwaitIdleFrame();
+        var count = (Label)overlay.FindChild("MatchCount", true, false);
+        var versions = overlay.FindChild("GameVersions", true, false);
+        Button VersionChip(string text) => versions.GetChildren().OfType<Button>().Single(b => b.Text == text);
+        void Pick(string version) => VersionChip(version).EmitSignal(Button.SignalName.Pressed);
+        AssertThat(versions.GetChildCount()).IsEqual(5);
+        AssertThat(count.Text).IsEqual("匹配 5 / 5");
+        AssertThat(count.GetGlobalRect().Position.Y).IsGreaterEqual(0f);
+        AssertThat(overlay.FindChild("CloseFilters", true, false) is Button).IsTrue();
+        foreach (string mode in modes)
+        {
+            Click("Mode_" + mode);
+            AssertThat(count.Text).IsEqual("匹配 1 / 5");
+            AssertThat(overlay.FindChildren("RoomCard_*", "", true, false).Count).IsEqual(1);
+            Click("Mode_" + mode);
+        }
+        Click("Mode_blitz");
+        Click("Mode_dread");
+        AssertThat(count.Text).IsEqual("匹配 2 / 5");
+        Pick("v0.115.0");
+        AssertThat(count.Text).IsEqual("匹配 1 / 5");
+        Pick("v0.114.0");
+        AssertThat(count.Text).IsEqual("匹配 2 / 5");
+        Click("Mode_");
+        AssertThat(count.Text).IsEqual("匹配 3 / 5");
+        overlay.ApplyRoomSnapshot(rooms.Where(r => r.GameMode != "dread").ToArray(), false);
+        await fixture.Runner.AwaitIdleFrame();
+        AssertThat(VersionChip("v0.114.0").IsVisibleInTree()).IsTrue();
+        AssertThat(count.Text).IsEqual("匹配 2 / 4");
+        Click("ResetFilters");
+        AssertThat(count.Text).IsEqual("匹配 4 / 4");
+        AssertThat(versions.GetChildCount()).IsEqual(4);
+        Click("CloseFilters");
+        await fixture.Runner.AwaitIdleFrame();
+        await fixture.Runner.AwaitIdleFrame();
+    }
+
     private static LobbyRoomSummary Sample(int id) => new()
     {
         RoomId = $"r{id}", RoomName = $"房间名称很长很长的房间 {id}", HostPlayerName = "玩家ABCDEFGHIJK",
