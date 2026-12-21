@@ -11,6 +11,26 @@ public sealed class LanConnectLobbyServerPanelTests
 {
     private const string BundledDefaultServer = "https://bundled-default.example";
 
+    [TestCase(1920, 1080)]
+    [TestCase(960, 540)]
+    public async Task Settings_overlay_preserves_lobby_geometry(int width, int height)
+    {
+        using LobbyOverlayFixture fixture = await LobbyOverlayFixture.Create(
+            new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        var before = overlay.TestState;
+        foreach (string button in new[] { "OpenSettings", "ToggleNetworkSettings", "CloseSettings" })
+        {
+            overlay.FindChild(button, true, false)!.EmitSignal(Button.SignalName.Pressed);
+            await fixture.Runner.AwaitIdleFrame();
+            await fixture.Runner.AwaitIdleFrame();
+            AssertThat(overlay.AnyDialogVisibleForTests).IsEqual(button != "CloseSettings");
+            AssertThat(overlay.TestState.RoomStageRect).IsEqual(before.RoomStageRect);
+            AssertThat(overlay.TestState.RoomDetailRect).IsEqual(before.RoomDetailRect);
+            AssertThat(overlay.TestState.ServerChatRect).IsEqual(before.ServerChatRect);
+        }
+    }
+
     [TestCase]
     public async Task Desktop_sidebar_is_room_details_above_fixed_server_chat()
     {

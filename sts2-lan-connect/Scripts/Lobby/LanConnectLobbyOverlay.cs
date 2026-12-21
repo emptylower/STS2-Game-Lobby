@@ -128,8 +128,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private Label? _selectedRoomProtocolLabel;
     private Label? _selectedRoomAccessLabel;
     private LobbyAnnouncementCarousel? _announcementCarousel;
-    private HSeparator? _settingsSeparator;
-    private VBoxContainer? _settingsSection;
+    private Control? _settingsSection;
     private Label? _networkSummaryLabel;
     private LineEdit? _displayNameInput;
     private readonly Dictionary<LineEdit, Action> _lengthCounterUpdaters = new();
@@ -962,6 +961,12 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             return true;
         }
 
+        if (_settingsSection?.Visible == true)
+        {
+            ToggleSettingsVisibility();
+            return true;
+        }
+
         return false;
     }
 
@@ -1053,6 +1058,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         {
             PersistSettings();
         }
+        if (_settingsSection != null) _settingsSection.Visible = false;
         Visible = false;
         RefreshServerChatPresentation(force: true, publishStateVisibility: publishChatVisibility);
         ResetRoomListTouchTracking();
@@ -1117,18 +1123,12 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _frameMargin.AddChild(root);
 
         root.AddChild(BuildHeaderRow());
-        _settingsSeparator = new HSeparator
-        {
-            Visible = false
-        };
-        root.AddChild(_settingsSeparator);
-        _settingsSection = BuildSettingsSection();
-        _settingsSection.Visible = false;
-        root.AddChild(_settingsSection);
         root.AddChild(BuildAnnouncementSection());
         root.AddChild(BuildMainContent());
         ApplyPassiveMouseFilterRecursive(root);
 
+        _settingsSection = BuildSettingsSection();
+        AddChild(_settingsSection);
         AddChild(BuildCreateDialog());
         AddChild(BuildCreateGuardDialog());
         AddChild(BuildJoinPasswordDialog());
@@ -1257,6 +1257,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _headerToolbar.AddChild(_themeButton);
 
         _settingsButton = CreateToolbarIconButton("展开或收起设置", ToggleSettingsVisibility, GlyphIconKind.Gear);
+        _settingsButton.Name = "OpenSettings";
         _headerToolbar.AddChild(_settingsButton);
 
         _closeButton = CreateDestructiveToolbarIconButton("返回上一级菜单", HideOverlay, GlyphIconKind.XClose);
@@ -1282,21 +1283,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return _announcementCarousel;
     }
 
-    private VBoxContainer BuildSettingsSection()
+    private Control BuildSettingsSection()
     {
-        VBoxContainer section = new()
-        {
-            SizeFlagsHorizontal = SizeFlags.ExpandFill
-        };
-
-        PanelContainer card = CreatePixelBorderPanel(background: CardColor, padding: 22);
-        section.AddChild(card);
-
-        VBoxContainer body = new();
-        body.AddThemeConstantOverride("separation", 14);
-        card.AddChild(body);
-
-        body.AddChild(CreateSectionLabel("玩家与网络"));
+        Control section = CreateDialogShell(out VBoxContainer body, spacious: true, settings: true);
+        section.Name = "SettingsDialog";
 
         Label intro = CreateBodyLabel("普通玩家默认走内置大厅服务。开发网络设置保留 HTTP 覆盖与建房令牌，默认不会在界面里明文回显。\n服务器地址只会在显式应用后切换。 ");
         intro.AutowrapMode = TextServer.AutowrapMode.WordSmart;
@@ -1310,6 +1300,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         body.AddChild(_networkSummaryLabel);
 
         _toggleNetworkSettingsButton = CreateInlineButton("展开开发网络设置", ToggleNetworkSettingsVisibility);
+        _toggleNetworkSettingsButton.Name = "ToggleNetworkSettings";
         body.AddChild(_toggleNetworkSettingsButton);
 
         _networkSettingsContainer = new VBoxContainer
@@ -1620,6 +1611,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         if (_createGuardDialogContainer?.Visible == true) return _createGuardDialogContainer;
         if (_createDialogContainer?.Visible == true) return _createDialogContainer;
         if (_filterDialogContainer?.Visible == true) return _filterDialogContainer;
+        if (_settingsSection?.Visible == true) return _settingsSection;
         return null;
     }
 
@@ -1644,22 +1636,6 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         AddFocusTarget(targets, _themeButton);
         AddFocusTarget(targets, _settingsButton);
         AddFocusTarget(targets, _closeButton);
-
-        if (_settingsSection?.Visible == true)
-        {
-            AddFocusTarget(targets, _displayNameInput);
-            AddFocusTarget(targets, _toggleNetworkSettingsButton);
-            if (_networkSettingsContainer?.Visible == true)
-            {
-                AddFocusTarget(targets, _serverBaseUrlInput);
-                AddFocusTarget(targets, _createRoomTokenInput);
-                AddFocusTarget(targets, _applyServerOverrideButton);
-                AddFocusTarget(targets, _toggleSensitiveNetworkButton);
-                AddFocusTarget(targets, _clearNetworkOverridesButton);
-            }
-            AddFocusTarget(targets, _repairSaveButton);
-            AddFocusTarget(targets, _copyDebugReportButton);
-        }
 
         AddFocusTarget(targets, _roomSearchInput);
         AddFocusTarget(targets, _roomFilterMenuButton);
@@ -2975,6 +2951,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         || _progressDialogContainer?.Visible == true
         || _resumeSlotDialogContainer?.Visible == true
         || _filterDialogContainer?.Visible == true
+        || _settingsSection?.Visible == true
         || _inviteConfirmDialogContainer?.Visible == true;
 
     private void ToggleThemeMenu()
@@ -3100,7 +3077,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         QueueFree();
     }
 
-    private Control CreateDialogShell(out VBoxContainer body, bool spacious = false)
+    private Control CreateDialogShell(out VBoxContainer body, bool spacious = false, bool settings = false)
     {
         Control shell = new()
         {
@@ -3128,8 +3105,11 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         if (spacious)
         {
             VBoxContainer dialogBody = body;
-            _createDialogCard = card;
-            _createDialogBody = dialogBody;
+            if (!settings)
+            {
+                _createDialogCard = card;
+                _createDialogBody = dialogBody;
+            }
             shell.AddChild(card);
             ScrollContainer scroll = new()
             {
@@ -3139,7 +3119,31 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
                 FollowFocus = true
             };
-            card.AddChild(scroll);
+            HBoxContainer? header = null;
+            if (settings)
+            {
+                var stack = new VBoxContainer();
+                card.AddChild(stack);
+                header = new HBoxContainer();
+                stack.AddChild(header);
+                var title = CreateSectionLabel("\u73a9\u5bb6\u4e0e\u7f51\u7edc");
+                title.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+                header.AddChild(title);
+                var close = CreateToolbarIconButton("\u5173\u95ed\u8bbe\u7f6e", ToggleSettingsVisibility, GlyphIconKind.XClose);
+                close.Name = "CloseSettings";
+                header.AddChild(close);
+                stack.AddChild(scroll);
+                veil.GuiInput += input =>
+                {
+                    if (input is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left }
+                        or InputEventScreenTouch { Pressed: true })
+                    {
+                        veil.AcceptEvent();
+                        if (shell.Visible) ToggleSettingsVisibility();
+                    }
+                };
+            }
+            else card.AddChild(scroll);
             scroll.AddChild(body);
 
             void UpdateLayout()
@@ -3154,7 +3158,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 float availableWidth = Math.Max(1f, viewport.X - margin * 2f);
                 float availableHeight = Math.Max(1f, viewport.Y - margin * 2f);
                 float width = Math.Min(760f, availableWidth);
-                float desiredHeight = Math.Min(dialogBody.GetCombinedMinimumSize().Y + 44f, 820f);
+                float headerHeight = header == null ? 0f : header.GetCombinedMinimumSize().Y + 12f;
+                float desiredHeight = Math.Min(dialogBody.GetCombinedMinimumSize().Y + 44f + headerHeight, 820f);
                 float height = Math.Min(Math.Max(420f, desiredHeight), availableHeight);
                 card.Position = new Vector2(
                     MathF.Round((viewport.X - width) * 0.5f),
@@ -3163,6 +3168,11 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             }
 
             shell.Resized += UpdateLayout;
+            if (settings)
+            {
+                shell.VisibilityChanged += UpdateLayout;
+                dialogBody.MinimumSizeChanged += UpdateLayout;
+            }
             Callable.From(UpdateLayout).CallDeferred();
         }
         else
@@ -5889,15 +5899,17 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     private void ToggleSettingsVisibility()
     {
-        if (_settingsSection == null || _settingsSeparator == null)
+        if (_settingsSection == null) return;
+        _settingsSection.Visible = !_settingsSection.Visible;
+        if (_settingsSection.Visible)
         {
-            return;
+            _toggleNetworkSettingsButton?.GrabFocus();
         }
-
-        bool nextVisible = !_settingsSection.Visible;
-        GD.Print($"sts2_lan_connect overlay: toggle settings -> {nextVisible}");
-        _settingsSection.Visible = nextVisible;
-        _settingsSeparator.Visible = nextVisible;
+        else
+        {
+            PersistSettings();
+            _settingsButton?.GrabFocus();
+        }
     }
 
     private void SetUnderlyingMenuVisible(bool visible)
@@ -6607,6 +6619,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             || _resumeSlotDialogContainer?.Visible == true
             || _inviteConfirmDialogContainer?.Visible == true
             || _filterDialogContainer?.Visible == true
+            || _settingsSection?.Visible == true
             || _progressDialogContainer?.Visible == true;
     }
 
