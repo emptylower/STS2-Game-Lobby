@@ -3633,7 +3633,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     }
 
     private sealed record RoomCardView(LobbyRoomSummary Room, bool Host, LanConnectLobbyTheme Theme,
-        Control Root, Action<LobbyRoomSummary, bool> Update);
+        Control Root, RoomMetaColumns Columns, Action<LobbyRoomSummary, bool> Update);
 
     private readonly Dictionary<string, RoomCardView> _cards = new(StringComparer.Ordinal);
     private readonly List<Control> _spacers = new();
@@ -3770,6 +3770,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
                 _roomListContainer.MoveChild(view.Root, index);
         }
         _stageSelectedRoomId = _selectedRoomId;
+        QueueRoomColumnLayout();
 
         // Keep the final page at the same card height as a full page.
         // Each card already has ExpandFill + ratio 1; spacers match.
@@ -4056,22 +4057,80 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         return label;
     }
 
-    private Control BuildRoomMetaRow(LobbyRoomSummary room, out Label playerCount)
+    private sealed record RoomMetaColumns(HBoxContainer Row, Label Host, Label Game, Label Mod,
+        Label Protocol, Label Count, Label Resume);
+
+    private bool _columnLayoutQueued;
+
+    private void QueueRoomColumnLayout()
+    {
+        if (_columnLayoutQueued) return;
+        _columnLayoutQueued = true;
+        Callable.From(AlignRoomColumns).CallDeferred();
+    }
+
+    private void AlignRoomColumns()
+    {
+        _columnLayoutQueued = false;
+        if (!IsInsideTree() || _cards.Count == 0) return;
+        var rows = _cards.Values.Select(card => card.Columns).ToArray();
+        float width = rows[0].Row.Size.X;
+        if (width <= 0) return; // Resized schedules another pass after initial layout.
+
+        static float Measure(Label label) => label.Text.Length == 0 ? 0 :
+            MathF.Ceiling(label.GetThemeFont("font").GetStringSize(label.Text,
+                HorizontalAlignment.Left, -1, label.GetThemeFontSize("font_size")).X) + 2;
+        float game = rows.Max(r => Measure(r.Game));
+        float mod = rows.Max(r => Measure(r.Mod));
+        float host = rows.Max(r => Measure(r.Host));
+        float protocol = rows.Max(r => Measure(r.Protocol));
+        float count = rows.Max(r => Measure(r.Count));
+        float resume = rows.Max(r => Measure(r.Resume));
+        float gap = rows[0].Row.GetThemeConstant("separation");
+        // Reserve the icon and its actual inner gap, even on rows without a saved run.
+        var group = (HBoxContainer)rows[0].Count.GetParent();
+        float players = group.GetChild<Control>(0).GetCombinedMinimumSize().X
+            + group.GetThemeConstant("separation") + count;
+        float available = Math.Max(1, width - players - resume - gap * (resume > 0 ? 5 : 4));
+        // Long preview versions share a budget on narrow screens. The other columns
+        // absorb surplus width, or yield space in proportion to their measured text.
+        float versionScale = Math.Min(1, available * 0.65f / (game + mod));
+        game *= versionScale;
+        mod *= versionScale;
+        float remaining = available - game - mod;
+        float hostWidth = remaining >= host + protocol
+            ? host + (remaining - host - protocol) / 3
+            : remaining * Math.Clamp(host / (host + protocol), 0.3f, 0.65f);
+        foreach (var r in rows)
+        {
+            r.Count.CustomMinimumSize = new Vector2(count, 0);
+            r.Resume.Visible = resume > 0;
+            r.Resume.CustomMinimumSize = new Vector2(resume, 0);
+            r.Host.SizeFlagsStretchRatio = hostWidth;
+            r.Game.SizeFlagsStretchRatio = game;
+            r.Mod.SizeFlagsStretchRatio = mod;
+            r.Protocol.SizeFlagsStretchRatio = remaining - hostWidth;
+        }
+    }
+
+    private RoomMetaColumns BuildRoomMetaRow(LobbyRoomSummary room)
     {
         HBoxContainer row = new() { Name = "RoomMeta", SizeFlagsHorizontal = SizeFlags.ExpandFill };
         row.AddThemeConstantOverride("separation", 10);
-        Label host = CreateMetaLabel($"HOST: {room.HostPlayerName}");
-        host.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
-        host.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        host.SizeFlagsStretchRatio = 1;
-        row.AddChild(host);
-        row.AddChild(CreateMetaLabel($"GAME: {room.Version}"));
-        row.AddChild(CreateMetaLabel($"MOD: {room.ModVersion}"));
-        Label protocol = CreateMetaLabel($"协议: {BuildRoomProtocolSummary(room)}");
-        protocol.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
-        protocol.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        protocol.SizeFlagsStretchRatio = 2;
-        row.AddChild(protocol);
+        row.Resized += QueueRoomColumnLayout;
+        Label Column(string name, string text)
+        {
+            Label label = CreateMetaLabel(text);
+            label.Name = name;
+            label.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+            label.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+            row.AddChild(label);
+            return label;
+        }
+        Label host = Column("Host", $"HOST: {room.HostPlayerName}");
+        Label game = Column("Game", $"GAME: {room.Version}");
+        Label mod = Column("Mod", $"MOD: {room.ModVersion}");
+        Label protocol = Column("Protocol", $"协议: {BuildRoomProtocolSummary(room)}");
 
         HBoxContainer playerGroup = new()
         {
@@ -4087,16 +4146,19 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             CustomMinimumSize = new Vector2(16f, 16f)
         };
         playerGroup.AddChild(peopleIcon);
-        playerCount = CreateMetaLabel($"{room.CurrentPlayers}/{room.MaxPlayers}");
+        Label playerCount = CreateMetaLabel($"{room.CurrentPlayers}/{room.MaxPlayers}");
+        playerGroup.Name = "Players";
         playerGroup.AddChild(playerCount);
+        Label resume = CreateMetaLabel(string.Empty);
+        resume.Name = "Resume";
+        row.AddChild(resume);
         if (room.SavedRun != null)
         {
             int slots = GetAvailableSavedRunSlots(room).Count;
-            Label resume = CreateMetaLabel(slots > 0 ? $"续局 · 可接管 {slots}" : "续局 · 暂无空位");
+            resume.Text = slots > 0 ? $"续局 · 可接管 {slots}" : "续局 · 暂无空位";
             resume.AddThemeColorOverride("font_color", slots > 0 ? WarningColor : TextMutedColor);
-            row.AddChild(resume);
         }
-        return row;
+        return new RoomMetaColumns(row, host, game, mod, protocol, playerCount, resume);
     }
 
     private static string BuildRoomProtocolSummary(LobbyRoomSummary room)
@@ -4293,18 +4355,19 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             topRow.AddChild(CreateSemanticTagPill("等待中继", WarningColor));
         }
 
-        body.AddChild(BuildRoomMetaRow(room, out Label playerCount));
+        var columns = BuildRoomMetaRow(room);
+        body.AddChild(columns.Row);
 
         ApplyPassiveMouseFilterRecursive(card);
         card.MouseFilter = MouseFilterEnum.Stop;
         card.Connect(Control.SignalName.GuiInput, Callable.From<InputEvent>(inputEvent => OnRoomCardGuiInput(room, inputEvent)));
         card.Connect(Control.SignalName.FocusEntered, Callable.From(() => OnRoomCardFocused(room, card)));
-        return new RoomCardView(room, isHostRoom, LobbyTheme, card, (next, selected) =>
+        return new RoomCardView(room, isHostRoom, LobbyTheme, card, columns, (next, selected) =>
         {
             bool countsChanged = room.CurrentPlayers != next.CurrentPlayers || room.MaxPlayers != next.MaxPlayers;
             // Input callbacks must use the latest join data even when the card looks identical.
             room = next;
-            if (countsChanged) playerCount.Text = $"{room.CurrentPlayers}/{room.MaxPlayers}";
+            if (countsChanged) columns.Count.Text = $"{room.CurrentPlayers}/{room.MaxPlayers}";
             if (countsChanged || selected != isSelected) ApplySelection(selected);
         });
     }

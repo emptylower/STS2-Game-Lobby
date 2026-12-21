@@ -53,6 +53,36 @@ public sealed class LanConnectLobbyServerPanelTests
         }
     }
 
+    [TestCase(1666, 1042)]
+    [TestCase(960, 540)]
+    public async Task Room_columns_align_across_versions_and_optional_slots(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        var rooms = new[] { Sample(1), Sample(2), Sample(3) };
+        rooms[0].SavedRun = null;
+        rooms[0].HostPlayerName = "i";
+        rooms[1].Version = "v0.107.1";
+        rooms[1].MaxPlayers = 12;
+        rooms[2].ModVersion = "0.6.5-alpha.2";
+        overlay.ApplyRoomSnapshot(rooms, true);
+        for (int i = 0; i < 5; i++) await fixture.Runner.AwaitIdleFrame();
+        var rows = overlay.FindChildren("RoomMeta", "", true, false).OfType<Control>().ToArray();
+        AssertThat(rows.Length).IsEqual(3);
+        foreach (string name in new[] { "Host", "Game", "Mod", "Protocol", "Players", "Resume" })
+        {
+            var positions = rows.Select(row => row.GetNode<Control>(name).GetGlobalRect().Position.X).ToArray();
+            AssertThat(positions.Max() - positions.Min()).IsLessEqual(1f);
+        }
+        if (width > 1000)
+        {
+            Label mod = rows[2].GetNode<Label>("Mod");
+            float measured = mod.GetThemeFont("font").GetStringSize(mod.Text, HorizontalAlignment.Left,
+                -1, mod.GetThemeFontSize("font_size")).X;
+            AssertThat(mod.Size.X).IsGreaterEqual(measured);
+        }
+    }
+
     [TestCase]
     public async Task Room_refresh_preserves_selection_and_fills_vacancies_until_manual_refresh()
     {
