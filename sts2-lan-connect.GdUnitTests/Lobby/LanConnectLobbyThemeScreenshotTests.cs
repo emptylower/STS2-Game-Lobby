@@ -94,10 +94,15 @@ public sealed class LanConnectLobbyThemeScreenshotTests
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-1")).IsTrue();
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-3")).IsFalse();
 
+                ulong[] CardIds() => overlay.FindChildren("RoomCard_*", "", true, false)
+                    .Select(node => node.GetInstanceId()).ToArray();
+                ulong[] before = CardIds();
+                AssertThat(before.Length > 0).IsTrue();
                 overlay.ClickRoomCardForTests("room-3");
                 await runner.AwaitIdleFrame();
                 await runner.AwaitIdleFrame();
 
+                AssertThat(CardIds().SequenceEqual(before)).IsTrue();
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-3")).IsTrue();
                 AssertThat(overlay.RoomCardShowsSelectBadgeForTests("room-1")).IsFalse();
             }
