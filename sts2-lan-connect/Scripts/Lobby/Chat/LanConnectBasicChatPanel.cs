@@ -859,7 +859,7 @@ internal sealed partial class LanConnectBasicChatPanel : VBoxContainer
         }
 
         HBoxContainer titleRow = new();
-        titleRow.AddThemeConstantOverride("separation", 10);
+        titleRow.AddThemeConstantOverride("separation", UsesLobbyStyle ? 8 : 10);
         messagesContainer.AddChild(titleRow);
 
         if (UsesLobbyStyle)

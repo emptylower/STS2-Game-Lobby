@@ -12,6 +12,34 @@ public sealed class LanConnectLobbyServerPanelTests
     private const string BundledDefaultServer = "https://bundled-default.example";
 
     [TestCase(1666, 1042)]
+    [TestCase(1280, 820)]
+    [TestCase(844, 390)]
+    public async Task Action_columns_and_room_list_align(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        Control Find(string name) => (Control)overlay.FindChild(name, true, false);
+        overlay.ApplyRoomSnapshot([Sample(1)], true);
+        overlay.ApplyRoomSnapshot(Enumerable.Range(1, 13).Select(Sample).ToArray(), false);
+        for (int i = 0; i < 5; i++) await fixture.Runner.AwaitIdleFrame();
+        AssertThat(Find("RoomFilterBar").Size.Y).IsLessEqual(58f);
+        var list = Find("RoomListFrame").GetGlobalRect();
+        var state = overlay.TestState;
+        float bottom = state.CompactSidebarScrollVisible ? state.CompactSidebarViewportRect.End.Y : state.ServerChatRect.End.Y;
+        AssertThat(list.End.Y).IsEqualApprox(bottom, 1f);
+        AssertThat(bottom).IsLessEqual(height);
+        foreach (var (button, status) in new[] { ("CreateRoom", "CreateStatus"), ("JoinRoom", "JoinStatus"), ("RefreshRooms", "SyncStatus") })
+        {
+            var rect = Find(button).GetGlobalRect();
+            var label = (Label)Find(button).FindChild("ButtonLabel", true, false);
+            AssertThat(rect.GetCenter().X).IsEqualApprox(Find(status).GetGlobalRect().GetCenter().X, 1f);
+            AssertThat(rect.Position.Y).IsEqual(Find("RoomActions").GetGlobalRect().Position.Y);
+            AssertThat(label.GetGlobalRect().End.X).IsLessEqual(rect.End.X);
+            AssertThat(rect.End.X).IsLessEqual(width);
+        }
+    }
+
+    [TestCase(1666, 1042)]
     [TestCase(844, 390)]
     public async Task Short_banners_keep_multiline_announcements_on_one_line(int width, int height)
     {
