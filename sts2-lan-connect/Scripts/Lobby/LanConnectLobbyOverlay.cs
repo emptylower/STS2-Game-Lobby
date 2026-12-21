@@ -1123,7 +1123,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill
         };
-        root.AddThemeConstantOverride("separation", 16);
+        root.AddThemeConstantOverride("separation", 8);
         _frameMargin.AddChild(root);
 
         root.AddChild(BuildHeaderRow());
@@ -1153,7 +1153,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         section.AddThemeConstantOverride("separation", 10);
 
         // Wrap entire header in a pixel-border panel
-        PanelContainer headerFrame = CreatePixelBorderPanel(background: CardColor, padding: 16);
+        PanelContainer headerFrame = CreatePixelBorderPanel(background: CardColor, padding: 7);
+        headerFrame.Name = "LobbyHeader";
         headerFrame.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         section.AddChild(headerFrame);
 
@@ -1200,19 +1201,21 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             CustomMinimumSize = new Vector2(28f, 28f)
         });
 
-        VBoxContainer titleGroup = new()
+        HBoxContainer titleGroup = new()
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill
         };
-        titleGroup.AddThemeConstantOverride("separation", 3);
+        titleGroup.AddThemeConstantOverride("separation", 12);
         _headerBrandRow.AddChild(titleGroup);
 
         _headerTitleLabel = CreateTitleLabel("SLAY THE SPIRE 2", 26);
+        _headerTitleLabel.SizeFlagsVertical = SizeFlags.ShrinkCenter;
         titleGroup.AddChild(_headerTitleLabel);
 
         _headerSubtitleLabel = CreateBodyLabel("[ MOD LOBBY ]");
         _headerSubtitleLabel.AddThemeFontSizeOverride("font_size", 14);
         _headerSubtitleLabel.AddThemeColorOverride("font_color", TextMutedColor);
+        _headerSubtitleLabel.SizeFlagsVertical = SizeFlags.ShrinkCenter;
         titleGroup.AddChild(_headerSubtitleLabel);
 
         _headerToolbar = new HBoxContainer()
@@ -1282,6 +1285,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     {
         _announcementCarousel = new LobbyAnnouncementCarousel
         {
+            Name = "LobbyAnnouncements",
             AutoAdvanceSeconds = 6d,
         };
         return _announcementCarousel;
@@ -2069,16 +2073,17 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         bool stackHeader = compact && size.X < 800f;
         _headerTitleLabel?.AddThemeFontSizeOverride("font_size", compact && size.X < 900f ? 20 : 26);
+        if (_headerSubtitleLabel != null) _headerSubtitleLabel.Visible = stackHeader || size.X >= 990f;
         bool headerChanged = stackHeader != _stackHeader;
         _stackHeader = stackHeader;
         if (_frameMargin?.GetChild(0) is VBoxContainer root)
-            root.AddThemeConstantOverride("separation", compact ? 6 : 16);
+            root.AddThemeConstantOverride("separation", compact ? 6 : 8);
         if (_roomStagePanel is VBoxContainer stage)
             stage.AddThemeConstantOverride("separation", compact ? 6 : 14);
         if (_roomHintLabel != null) _roomHintLabel.Visible = !compact;
         if (_headerContentHost != null)
         {
-            _headerContentHost.CustomMinimumSize = new Vector2(0f, stackHeader ? 106f : compact ? 56f : 64f);
+            _headerContentHost.CustomMinimumSize = new Vector2(0f, stackHeader ? 106f : compact ? 48f : 50f);
         }
 
         if (_headerToolbar != null)

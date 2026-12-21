@@ -24,7 +24,6 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
     private Label? _iconLabel;
     private Label? _titleLabel;
     private Label? _dateLabel;
-    private Label? _bodyLabel;
     private Button? _copyButton;
     private Button? _previousButton;
     private Button? _nextButton;
@@ -43,7 +42,7 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
         MouseFilter = MouseFilterEnum.Stop;
         ProcessMode = ProcessModeEnum.Always;
         SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        CustomMinimumSize = new Vector2(0f, 68f);
+        CustomMinimumSize = new Vector2(0f, 48f);
         BuildUi();
     }
 
@@ -115,18 +114,23 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
         RefreshCurrentAnnouncement();
     }
 
+    private static StyleBoxFlat CreateFrameStyle()
+    {
+        StyleBoxFlat frameStyle = CreatePanelStyle(BaseBackgroundColor, BorderColor, radius: 0, borderWidth: 2, padding: 0, shadowSize: 2, shadowColor: new Color(BorderColor, 0.7f));
+        frameStyle.ContentMarginLeft = 14;
+        frameStyle.ContentMarginRight = 14;
+        frameStyle.ContentMarginTop = 5;
+        frameStyle.ContentMarginBottom = 4;
+        return frameStyle;
+    }
+
     private void BuildUi()
     {
         // Frame panel — padding is applied via StyleBox content margins,
         // which is the ONLY way to add inner spacing inside a PanelContainer.
         // Anchor offsets and MarginContainer offsets are ignored by Container parents.
-        StyleBoxFlat frameStyle = CreatePanelStyle(BaseBackgroundColor, BorderColor, radius: 0, borderWidth: 2, padding: 0, shadowSize: 2, shadowColor: new Color(BorderColor, 0.7f));
-        frameStyle.ContentMarginLeft = 24;
-        frameStyle.ContentMarginRight = 24;
-        frameStyle.ContentMarginTop = 14;
-        frameStyle.ContentMarginBottom = 10;
         _frame = new PanelContainer { ClipContents = true };
-        _frame.AddThemeStyleboxOverride("panel", frameStyle);
+        _frame.AddThemeStyleboxOverride("panel", CreateFrameStyle());
         _frame.SetAnchorsPreset(LayoutPreset.FullRect);
         _frame.MouseFilter = MouseFilterEnum.Stop;
         _frame.Connect(Control.SignalName.MouseEntered, Callable.From(() => _paused = true));
@@ -149,7 +153,7 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill
         };
-        root.AddThemeConstantOverride("separation", 4);
+        root.AddThemeConstantOverride("separation", 2);
         _frame.AddChild(root);
 
         HBoxContainer mainRow = new()
@@ -188,6 +192,9 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
         {
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             AutowrapMode = TextServer.AutowrapMode.Off,
+            Name = "AnnouncementLine",
+            VerticalAlignment = VerticalAlignment.Center,
+            TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
             ClipText = true
         };
         _titleLabel.AddThemeColorOverride("font_color", TextStrongColor);
@@ -237,17 +244,6 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
         _nextButton = CreateNavButton("›", () => Advance(1));
         _nextButton.Visible = false;
         mainRow.AddChild(_nextButton);
-
-        _bodyLabel = new Label
-        {
-            Visible = false,
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            AutowrapMode = TextServer.AutowrapMode.Off,
-            ClipText = true
-        };
-        _bodyLabel.AddThemeColorOverride("font_color", TextMutedColor);
-        _bodyLabel.AddThemeFontSizeOverride("font_size", 13);
-        root.AddChild(_bodyLabel);
 
         // Progress bar
         _progressTrack = new Control
@@ -304,12 +300,7 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
 
         if (_frame != null)
         {
-            StyleBoxFlat refreshStyle = CreatePanelStyle(BaseBackgroundColor, BorderColor, radius: 0, borderWidth: 2, padding: 0, shadowSize: 2, shadowColor: new Color(BorderColor, 0.7f));
-            refreshStyle.ContentMarginLeft = 24;
-            refreshStyle.ContentMarginRight = 24;
-            refreshStyle.ContentMarginTop = 14;
-            refreshStyle.ContentMarginBottom = 10;
-            _frame.AddThemeStyleboxOverride("panel", refreshStyle);
+            _frame.AddThemeStyleboxOverride("panel", CreateFrameStyle());
             _frame.TooltipText = tooltipText;
         }
 
@@ -329,23 +320,18 @@ internal sealed partial class LobbyAnnouncementCarousel : Control
 
         if (_titleLabel != null)
         {
-            _titleLabel.Text = NormalizeText(GetAnnouncementDisplayTitle(current));
+            string title = GetAnnouncementDisplayTitle(current);
+            string body = GetAnnouncementDisplayBody(current);
+            string line = body.Length == 0 ? title : $"{title}  ·  {body}";
+            _titleLabel.Text = NormalizeText(line.ReplaceLineEndings(" "));
             _titleLabel.TooltipText = tooltipText;
         }
 
         if (_dateLabel != null)
         {
-            _dateLabel.Text = NormalizeText(current.DateLabel?.Trim() ?? string.Empty);
+            _dateLabel.Text = NormalizeText(current.DateLabel?.Trim().ReplaceLineEndings(" ") ?? string.Empty);
             _dateLabel.Visible = !string.IsNullOrWhiteSpace(_dateLabel.Text);
             _dateLabel.TooltipText = tooltipText;
-        }
-
-        if (_bodyLabel != null)
-        {
-            string bodyText = GetAnnouncementDisplayBody(current);
-            _bodyLabel.Text = NormalizeText(bodyText);
-            _bodyLabel.TooltipText = tooltipText;
-            _bodyLabel.Visible = !_compactMode && !string.IsNullOrWhiteSpace(bodyText);
         }
 
         if (_copyButton != null)

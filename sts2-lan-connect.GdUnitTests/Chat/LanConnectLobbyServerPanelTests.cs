@@ -13,6 +13,32 @@ public sealed class LanConnectLobbyServerPanelTests
 
     [TestCase(1666, 1042)]
     [TestCase(844, 390)]
+    public async Task Short_banners_keep_multiline_announcements_on_one_line(int width, int height)
+    {
+        using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
+        var overlay = fixture.Overlay;
+        var header = (Control)overlay.FindChild("LobbyHeader", true, false);
+        var carousel = (LobbyAnnouncementCarousel)overlay.FindChild("LobbyAnnouncements", true, false);
+        var before = overlay.TestState.RoomStageRect;
+        carousel.SetAnnouncements([new LobbyAnnouncementItem
+        {
+            Title = "提示", Body = "正文\n" + new string('长', 160), DateLabel = "2026.12.10", Enabled = true
+        }]);
+        for (int i = 0; i < 4; i++) await fixture.Runner.AwaitIdleFrame();
+        var line = (Label)carousel.FindChild("AnnouncementLine", true, false);
+        AssertThat(line.Text.Contains("正文")).IsTrue();
+        AssertThat(line.GetLineCount()).IsEqual(1);
+        AssertThat(header.Size.Y).IsLessEqual(64f);
+        AssertThat(carousel.Size.Y).IsLessEqual(48f);
+        AssertThat(carousel.GetChild<Control>(0).Size.Y).IsLessEqual(carousel.Size.Y);
+        AssertThat(header.GetGlobalRect().End.Y).IsLess(carousel.GetGlobalRect().Position.Y);
+        AssertThat(carousel.GetGlobalRect().End.Y).IsLess(before.Position.Y);
+        AssertThat(overlay.TestState.RoomStageRect).IsEqual(before);
+        AssertThat(overlay.FindChild("OpenSettings", true, false) is Button gear && gear.GetGlobalRect().End.X < width).IsTrue();
+    }
+
+    [TestCase(1666, 1042)]
+    [TestCase(844, 390)]
     public async Task Filters_combine_modes_and_game_versions_and_reset(int width, int height)
     {
         using var fixture = await LobbyOverlayFixture.Create(new Vector2I(width, height), LanConnectServerChatPresentation.Ready);
@@ -92,7 +118,7 @@ public sealed class LanConnectLobbyServerPanelTests
             AssertThat(cards[0].FindChildren("*", "Label", true, false).OfType<Label>().First(l => l.Text.StartsWith("房间名称")).Size.X).IsGreater(38f);
             if (height == 540) AssertThat(cards.Length).IsGreaterEqual(3);
             if (height == 720) AssertThat(cards.Length).IsGreaterEqual(5);
-            if (height >= 1042) AssertThat(cards.Length).IsGreaterEqual(7);
+            if (height >= 1042) AssertThat(cards.Length).IsGreaterEqual(8);
             foreach (Control card in cards)
             {
                 AssertThat(card.GetMeta("room_id").AsString()).IsEqual($"r{++seen}");
