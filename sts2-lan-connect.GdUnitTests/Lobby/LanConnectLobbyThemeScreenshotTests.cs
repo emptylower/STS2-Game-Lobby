@@ -113,6 +113,35 @@ public sealed class LanConnectLobbyThemeScreenshotTests
         }
     }
 
+    [TestCase]
+    public async Task Refresh_keeps_action_status_and_chat_bounds_stable()
+    {
+        (LanConnectLobbyOverlay overlay, ISceneRunner runner) = await BuildOverlay();
+        using (runner)
+        {
+            var box = (Control)overlay.FindChild("ActionStatusBox", true, false);
+            Rect2 initial = box.GetGlobalRect();
+            Rect2 chat = overlay.TestState.ServerChatRect;
+            AssertThat(initial.Size.Y > 0 && chat.Size.Y > 0).IsTrue();
+            foreach (bool busy in new[] { true, false, true, false })
+            {
+                overlay.SetRefreshInFlightForTests(busy);
+                await runner.AwaitIdleFrame();
+                await runner.AwaitIdleFrame();
+                AssertThat(box.GetGlobalRect().IsEqualApprox(initial)).IsTrue();
+                AssertThat(overlay.TestState.ServerChatRect.IsEqualApprox(chat)).IsTrue();
+                Control sync = (Control)box.FindChild("SyncStatus", true, false);
+                AssertThat(sync.IsVisibleInTree()).IsTrue();
+                AssertThat(sync.TooltipText.Contains("正在同步")).IsEqual(busy);
+                foreach (string name in new[] { "CreateStatus", "JoinStatus" })
+                {
+                    Control cell = (Control)box.FindChild(name, true, false);
+                    AssertThat(cell.GetGlobalRect().Position.Y).IsEqual(sync.GetGlobalRect().Position.Y);
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// Builds a fresh <see cref="LanConnectLobbyOverlay"/> in test mode (mirroring
     /// <c>LobbyOverlayFixture.Create</c> in <c>LanConnectLobbyServerPanelTests</c>: a ready server

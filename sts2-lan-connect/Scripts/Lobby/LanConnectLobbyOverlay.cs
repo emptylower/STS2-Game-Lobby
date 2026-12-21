@@ -166,13 +166,10 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private Button? _filterDailyButton;
     private Button? _filterCustomButton;
     private Label? _actionAvailabilityLabel;
-    private Label? _actionCreateStatusValue;
-    private ColorRect? _actionCreateStatusDot;
-    private Label? _actionJoinStatusValue;
-    private ColorRect? _actionJoinStatusDot;
-    private Label? _actionSyncStatusValue;
-    private ColorRect? _actionSyncStatusDot;
-    private HBoxContainer? _actionSyncStatusRow;
+    private GlyphIcon? _createStatus;
+    private GlyphIcon? _joinStatus;
+    private GlyphIcon? _syncStatus;
+    private bool _hasSyncedRooms;
     private Button? _refreshButton;
     private Button? _createButton;
     private Button? _joinButton;
@@ -2455,20 +2452,16 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         _closeRoomButton.Visible = false;
         body.AddChild(_closeRoomButton);
 
-        // Spacer before status indicators (reference: mt-3 = 12px)
-        Control statusSpacer = new() { CustomMinimumSize = new Vector2(0f, 6f) };
-        body.AddChild(statusSpacer);
-
-        // Status box (sunken/inset style) with structured KEY: VALUE rows
-        PanelContainer statusBox = new() { ClipContents = true };
-        statusBox.AddThemeStyleboxOverride("panel", CreatePixelStyle(SurfaceMutedColor, BorderColor, borderWidth: 2, padding: 8, shadowSize: 0));
-        VBoxContainer statusBody = new();
-        statusBody.AddThemeConstantOverride("separation", 4);
+        // A single, permanent row keeps the chat viewport stable during polling.
+        PanelContainer statusBox = new() { Name = "ActionStatusBox", ClipContents = true };
+        statusBox.AddThemeStyleboxOverride("panel", CreatePixelStyle(SurfaceMutedColor, BorderColor, borderWidth: 1, padding: 6, shadowSize: 0));
+        HBoxContainer statusBody = new();
+        statusBody.AddThemeConstantOverride("separation", 0);
         statusBox.AddChild(statusBody);
-
-        (_actionCreateStatusDot, _actionCreateStatusValue) = BuildActionStatusRow(statusBody, "CREATE:");
-        (_actionJoinStatusDot, _actionJoinStatusValue) = BuildActionStatusRow(statusBody, "JOIN:");
-        (_actionSyncStatusDot, _actionSyncStatusValue, _actionSyncStatusRow) = BuildActionStatusRowWithContainer(statusBody, "");
+        _createStatus = AddActionStatus(statusBody, "CreateStatus", "建房");
+        _joinStatus = AddActionStatus(statusBody, "JoinStatus", "加入");
+        _syncStatus = AddActionStatus(statusBody, "SyncStatus", "同步");
+        UpdateSyncStatus();
 
         // Keep legacy label hidden for any code that still references it
         _actionAvailabilityLabel = new Label { Visible = false };
@@ -3412,6 +3405,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             double? measuredProbeRtt = await probeTask;
             (bool announcementSuccess, IReadOnlyList<LobbyAnnouncementItem> announcementItems) = await announcementTask;
             _lastLobbyRttMs = measuredProbeRtt ?? -1d;
+            _hasSyncedRooms = true;
             _consecutiveRefreshFailures = 0;
             _rooms.Clear();
             _rooms.AddRange(rooms);
@@ -5841,6 +5835,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         if (_refreshButton != null)
         {
             _refreshButton.Disabled = IsServerSwitchUiBusy;
+            UpdateSyncStatus();
         }
 
         if (_chooseDirectoryServerButton != null)
@@ -5990,30 +5985,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
         UpdateServerOverrideButtons();
 
-        // Update structured action status rows
-        if (_actionCreateStatusDot != null && _actionCreateStatusValue != null)
-        {
-            bool createOk = createDisabledReason == null;
-            _actionCreateStatusDot.Color = createOk ? SuccessColor : DangerColor;
-            SetLabelText(_actionCreateStatusValue, createOk ? "OK" : "BLOCKED");
-            _actionCreateStatusValue.AddThemeColorOverride("font_color", createOk ? SuccessColor : DangerColor);
-        }
-
-        if (_actionJoinStatusDot != null && _actionJoinStatusValue != null)
-        {
-            bool joinOk = joinDisabledReason == null;
-            _actionJoinStatusDot.Color = joinOk ? SuccessColor : AccentColor;
-            SetLabelText(_actionJoinStatusValue, joinOk ? "OK" : "BLOCKED");
-            _actionJoinStatusValue.AddThemeColorOverride("font_color", joinOk ? SuccessColor : AccentColor);
-        }
-
-        if (_actionSyncStatusRow != null && _actionSyncStatusDot != null && _actionSyncStatusValue != null)
-        {
-            _actionSyncStatusRow.Visible = refreshBusy;
-            _actionSyncStatusDot.Color = AccentColor;
-            SetLabelText(_actionSyncStatusValue, "SYNCING...");
-            _actionSyncStatusValue.AddThemeColorOverride("font_color", TextMutedColor);
-        }
+        UpdateAvailabilityIcon(_createStatus, createDisabledReason);
+        UpdateAvailabilityIcon(_joinStatus, joinDisabledReason);
 
         string actionState = $"refresh={refreshBusy};action={actionBusy};hasRunSave={hasRunSave};hasActiveRoom={hasActiveRoom};hasLobbyEndpoint={hasLobbyEndpoint};rooms={_rooms.Count};selected={(selectedRoom == null ? "<none>" : selectedRoom.RoomId)};create={(createDisabledReason ?? "enabled")};join={(joinDisabledReason ?? "enabled")}";
         if (_lastActionDebugState != actionState)
@@ -8423,53 +8396,54 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         button.AddThemeFontSizeOverride("font_size", 17);
     }
 
-    private static (ColorRect Dot, Label Value) BuildActionStatusRow(VBoxContainer parent, string keyText)
+    private static GlyphIcon AddActionStatus(HBoxContainer parent, string name, string caption)
     {
-        HBoxContainer row = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        row.AddThemeConstantOverride("separation", 6);
-        parent.AddChild(row);
-
-        ColorRect dot = new()
+        if (parent.GetChildCount() > 0)
         {
-            Color = SuccessColor,
-            CustomMinimumSize = new Vector2(6f, 6f),
-            SizeFlagsVertical = SizeFlags.ShrinkCenter
+            parent.AddChild(new ColorRect
+            {
+                Color = BorderColor, CustomMinimumSize = new Vector2(1, 13),
+                SizeFlagsVertical = SizeFlags.ShrinkCenter, MouseFilter = MouseFilterEnum.Ignore
+            });
+        }
+        HBoxContainer cell = new()
+        {
+            Name = name, Alignment = BoxContainer.AlignmentMode.Center,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill, MouseFilter = MouseFilterEnum.Stop
         };
-        row.AddChild(dot);
-
-        Label key = CreateBodyLabel(keyText);
-        key.AddThemeColorOverride("font_color", TextMutedColor);
-        key.AddThemeFontSizeOverride("font_size", 12);
-        row.AddChild(key);
-
-        Label value = CreateBodyLabel("OK");
-        value.AddThemeColorOverride("font_color", SuccessColor);
-        value.AddThemeFontSizeOverride("font_size", 12);
-        row.AddChild(value);
-
-        return (dot, value);
+        cell.AddThemeConstantOverride("separation", 5);
+        parent.AddChild(cell);
+        GlyphIcon icon = new()
+        {
+            Name = "StatusIcon", Kind = GlyphIconKind.InfoCircle, GlyphColor = TextMutedColor,
+            CustomMinimumSize = new Vector2(15, 15), SizeFlagsVertical = SizeFlags.ShrinkCenter
+        };
+        cell.AddChild(icon);
+        Label label = CreateBodyLabel(caption);
+        label.AutowrapMode = TextServer.AutowrapMode.Off;
+        label.MouseFilter = MouseFilterEnum.Ignore;
+        label.AddThemeFontSizeOverride("font_size", 13);
+        label.AddThemeColorOverride("font_color", TextMutedColor);
+        cell.AddChild(label);
+        return icon;
     }
 
-    private static (ColorRect Dot, Label Value, HBoxContainer Row) BuildActionStatusRowWithContainer(VBoxContainer parent, string keyText)
+    private static void UpdateAvailabilityIcon(GlyphIcon? icon, string? reason)
     {
-        HBoxContainer row = new() { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        row.AddThemeConstantOverride("separation", 6);
-        parent.AddChild(row);
+        icon?.SetStatus(reason == null ? GlyphIconKind.Check : GlyphIconKind.Lock,
+            reason == null ? SuccessColor : WarningColor, reason ?? "可用");
+    }
 
-        ColorRect dot = new()
-        {
-            Color = AccentColor,
-            CustomMinimumSize = new Vector2(6f, 6f),
-            SizeFlagsVertical = SizeFlags.ShrinkCenter
-        };
-        row.AddChild(dot);
-
-        Label value = CreateBodyLabel("SYNCING...");
-        value.AddThemeColorOverride("font_color", TextMutedColor);
-        value.AddThemeFontSizeOverride("font_size", 12);
-        row.AddChild(value);
-
-        return (dot, value, row);
+    private void UpdateSyncStatus()
+    {
+        if (_refreshInFlight)
+            _syncStatus?.SetStatus(GlyphIconKind.Refresh, AccentColor, "正在同步房间列表");
+        else if (_consecutiveRefreshFailures > 0)
+            _syncStatus?.SetStatus(GlyphIconKind.XClose, DangerColor, "房间列表同步失败");
+        else if (_hasSyncedRooms)
+            _syncStatus?.SetStatus(GlyphIconKind.Check, SuccessColor, "房间列表已同步");
+        else
+            _syncStatus?.SetStatus(GlyphIconKind.InfoCircle, TextMutedColor, "等待首次同步");
     }
 
     private Label CreateMetricStatusRow(VBoxContainer parent, string labelText, string valueText)
@@ -8587,9 +8561,23 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         // Render resolution: 4x the 24px viewbox for crisp rendering at all display sizes.
         private const int SvgRenderSize = 96;
 
-        public GlyphIconKind Kind { get; init; }
+        public GlyphIconKind Kind { get; set; }
 
-        public Color GlyphColor { get; init; } = Colors.White;
+        public Color GlyphColor { get; set; } = Colors.White;
+
+        public void SetStatus(GlyphIconKind kind, Color color, string description)
+        {
+            Control cell = GetParent<Control>();
+            if (cell.TooltipText != description)
+            {
+                cell.TooltipText = description;
+                cell.AccessibilityDescription = description;
+            }
+            if (Kind == kind && GlyphColor == color) return;
+            Kind = kind;
+            GlyphColor = color;
+            QueueRedraw();
+        }
 
         public float StrokeWidth { get; init; } = 2f;
 
