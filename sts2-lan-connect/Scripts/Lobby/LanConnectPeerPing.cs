@@ -45,6 +45,13 @@ internal static class LanConnectPeerPing
 
     internal static async Task<PeerProbeResult> ProbeAsync(string baseUrl, HttpMessageHandler handler, CancellationToken ct)
     {
+        using var client = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout };
+        return await ProbeAsync(baseUrl, client, ct, null, null);
+    }
+
+    internal static async Task<PeerProbeResult> ProbeAsync(string baseUrl, HttpClient client, CancellationToken ct,
+        Action<PeerProbeResult>? firstSample, Lazy<Task<(int? Ms, string? Body)>>? legacy)
+    {
         if (ct.IsCancellationRequested)
         {
             return new PeerProbeResult(-1, PingBucket.Unreachable, null);
@@ -56,7 +63,7 @@ internal static class LanConnectPeerPing
         }
 
         string trimmed = baseUrl.TrimEnd('/');
-        using var client = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout };
+
 
         // Tier 1 — peer-aware health endpoint, returns displayName.
         string challenge = Convert.ToHexString(Guid.NewGuid().ToByteArray()).ToLowerInvariant();
@@ -69,6 +76,7 @@ internal static class LanConnectPeerPing
 
         if (firstHealthMs != null)
         {
+            firstSample?.Invoke(new(firstHealthMs.Value, BucketFor(firstHealthMs.Value), displayName));
             var (secondHealthMs, _) = await TimeRequestAsync(client, healthUrl, readDisplayName: false, ct);
             if (ct.IsCancellationRequested)
             {
@@ -81,7 +89,9 @@ internal static class LanConnectPeerPing
 
         // Tier 2 — legacy /probe (ping-only, all server versions).
         string probeUrl = $"{trimmed}/probe";
-        var (firstProbeMs, _) = await TimeRequestAsync(client, probeUrl, readDisplayName: false, ct);
+        int? firstProbeMs = legacy == null
+            ? (await TimeRequestAsync(client, probeUrl, readDisplayName: false, ct)).Ms
+            : (await legacy.Value).Ms;
         if (ct.IsCancellationRequested)
         {
             return new PeerProbeResult(-1, PingBucket.Unreachable, null);
@@ -89,6 +99,7 @@ internal static class LanConnectPeerPing
 
         if (firstProbeMs != null)
         {
+            firstSample?.Invoke(new(firstProbeMs.Value, BucketFor(firstProbeMs.Value), null));
             var (secondProbeMs, _) = await TimeRequestAsync(client, probeUrl, readDisplayName: false, ct);
             if (ct.IsCancellationRequested)
             {

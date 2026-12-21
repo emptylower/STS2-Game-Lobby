@@ -10,6 +10,23 @@ namespace Sts2LanConnect.GdUnitTests.Chat;
 public sealed class LanConnectServerSelectionDialogTests
 {
     [TestCase]
+    public void Live_results_update_existing_labels()
+    {
+        LanConnectServerSelectionDialog dialog = AutoFree(new LanConnectServerSelectionDialog())!;
+        var entry = new ServerListEntry { Address = "https://example.test" };
+        var (card, update) = dialog.CreateLiveRowForTests(entry);
+        AutoFree(card);
+        var name = Find<Label>(card, "ServerName");
+        var rooms = Find<Label>(card, "Rooms");
+        AssertThat(name.Text).IsEqual(entry.Address);
+        entry.DisplayName = "Live";
+        entry.Rooms = 7;
+        update(entry);
+        AssertThat(name.Text).IsEqual("Live");
+        AssertThat(rooms.Text).IsEqual("\u623f\u95f4 7");
+    }
+
+    [TestCase]
     public void Featured_mod_sync_server_renders_pin_and_capability_badges()
     {
         LanConnectServerSelectionDialog dialog = AutoFree(new LanConnectServerSelectionDialog())!;

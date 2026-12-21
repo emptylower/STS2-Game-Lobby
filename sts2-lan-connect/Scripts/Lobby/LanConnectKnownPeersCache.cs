@@ -74,6 +74,27 @@ internal static class LanConnectKnownPeersCache
         }
     }
 
+    // Only update existing candidates. Probing must not add servers, mark a successful
+    // connection, or resurrect entries removed by a reset while the dialog was open.
+    internal static void RememberNames(IReadOnlyDictionary<string, string> names)
+    {
+        if (names.Count == 0) return;
+        lock (Sync)
+        {
+            var peers = Load();
+            bool changed = false;
+            foreach (var peer in peers)
+            {
+                if (string.IsNullOrWhiteSpace(peer.Address) ||
+                    !names.TryGetValue(peer.Address.Trim().TrimEnd('/'), out string? name) ||
+                    peer.DisplayName == name) continue;
+                peer.DisplayName = name;
+                changed = true;
+            }
+            if (changed) Save(peers);
+        }
+    }
+
     public static void Reset()
     {
         lock (Sync) { if (File.Exists(PathFile)) File.Delete(PathFile); }
