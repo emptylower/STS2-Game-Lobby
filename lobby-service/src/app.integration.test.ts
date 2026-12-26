@@ -4309,3 +4309,36 @@ test("server chat history snapshot replays the masked message to a new connectio
     cleanupTempDir(config);
   }
 });
+test("rooms cache separates public and privileged saved slots and invalidates on delete", async () => {
+  const config = testConfig({
+    publicRoomListEnabled: true, enforceLobbyAccessToken: true,
+    lobbyAccessToken: "lobby-secret", createRoomTrustedProxies: [],
+  });
+  const service = await createLobbyService(config);
+  try {
+    const base = "http://127.0.0.1:" + (await service.start()).port + "/rooms";
+    const headers = { "x-lobby-access-token": "lobby-secret", "content-type": "application/json" };
+    const created = await fetch(base, { method: "POST", headers, body: JSON.stringify({
+      roomName: "example", hostPlayerName: "Host", gameMode: "standard", version: "1.0.0",
+      modVersion: "0.5.5", maxPlayers: 4, hostConnectionInfo: { enetPort: 7777 },
+      savedRun: { saveKey: "slot", connectedPlayerNetIds: ["1"], slots: [
+        { netId: "1", characterId: "ironclad", characterName: "Ironclad", playerName: "PrivateName", isHost: true },
+      ] },
+    }) });
+    assert.equal(created.status, 201);
+    const { roomId, hostToken } = await created.json() as { roomId: string; hostToken: string };
+    for (const trusted of [true, false, true, false]) {
+      const response = await fetch(base, { headers: trusted ? headers : {} });
+      assert.equal(response.status, 200);
+      assert.equal((await response.text()).includes("PrivateName"), trusted);
+    }
+    const removed = await fetch(base + "/" + roomId, {
+      method: "DELETE", headers, body: JSON.stringify({ hostToken }),
+    });
+    assert.ok(removed.ok);
+    assert.deepEqual(await (await fetch(base)).json(), []);
+  } finally {
+    await service.close();
+    cleanupTempDir(config);
+  }
+});

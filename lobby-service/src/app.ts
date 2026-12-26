@@ -461,7 +461,7 @@ export async function createLobbyService(
     const relayTrafficSnapshot = relayManager.getTrafficSnapshot();
     res.json({
       ok: true,
-      rooms: store.listRooms().length,
+      rooms: store.countVisibleRooms(),
       strictGameVersionCheck: env.strictGameVersionCheck,
       strictModVersionCheck: env.strictModVersionCheck,
       connectionStrategy: env.connectionStrategy,
@@ -593,6 +593,7 @@ export async function createLobbyService(
     console.log(`[chat] ticket issued expiresAt=${issued.expiresAt}`);
   });
 
+  const roomViews = new Map<boolean, { revision: number; expires: number; json: string }>();
   app.get("/rooms", (req, res) => {
     cleanupExpiredRoomsNow();
     if (!env.publicRoomListEnabled && !isTrustedOperationsRequest(req) && !hasLobbyReadAccessToken(req)) {
@@ -600,7 +601,14 @@ export async function createLobbyService(
     }
 
     const trustedView = isTrustedOperationsRequest(req) || hasLobbyReadAccessToken(req);
-    res.json(store.listRooms().map((room) => toRoomListView(room, trustedView)));
+    const now = performance.now();
+    let view = roomViews.get(trustedView);
+    if (!view || view.revision !== store.listRevision || view.expires <= now) {
+      const json = JSON.stringify(store.listRooms().map(room => toRoomListView(room, trustedView)));
+      view = { revision: store.listRevision, expires: now + 500, json };
+      roomViews.set(trustedView, view);
+    }
+    res.type("application/json").send(view.json);
   });
 
   app.get("/announcements", (_req, res) => {
@@ -715,7 +723,7 @@ export async function createLobbyService(
         }
       }
 
-      const room = store.createRoom(roomInput, requestIp(req));
+      const room = await store.createRoomAsync(roomInput, requestIp(req));
       createdRoom = {
         roomId: room.roomId,
         hostToken: room.hostToken,
@@ -786,7 +794,7 @@ export async function createLobbyService(
 
       assertCreateJoinRateLimit(req, "join_room");
       await assertNameAllowedByModeration(joinInput.playerName, "player_name", requestIp(req));
-      const response = store.joinRoom(req.params.id, joinInput);
+      const response = await store.joinRoomAsync(req.params.id, joinInput);
       const relayEndpoint = relayManager.getRoomEndpoint(req.params.id, resolveAdvertisedRelayHost(req));
       if (relayEndpoint) {
         response.connectionPlan.relayAllowed = true;
@@ -856,7 +864,7 @@ export async function createLobbyService(
       }
 
       cleanupExpiredRoomsNow();
-      const result = store.modPreflight(req.params.id, {
+      const result = await store.modPreflightAsync(req.params.id, {
         playerName,
         password,
         gameVersion,
@@ -1740,7 +1748,7 @@ export async function createLobbyService(
       getSnapshot: () => {
         const guard = getCreateRoomGuardSnapshot();
         return {
-          rooms: store.listRooms().length,
+          rooms: store.countVisibleRooms(),
           currentBandwidthMbps: guard.currentBandwidthMbps,
           bandwidthCapacityMbps: guard.bandwidthCapacityMbps,
           resolvedCapacityMbps: guard.resolvedCapacityMbps,

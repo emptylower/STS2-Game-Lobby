@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import { resolveModDiff } from "./mod-sync/diff.js";
 import type { LobbyModDescriptor, ModDiffResult } from "./mod-sync/protocol.js";
 import { canonicalModInventoryJson, validateModInventory } from "./mod-sync/validator.js";
@@ -372,6 +372,15 @@ export class LobbyStore {
     };
   }
 
+  private revision = 0;
+  get listRevision() { return this.revision; }
+
+  countVisibleRooms() {
+    let count = 0;
+    for (const room of this.rooms.values()) if (room.status !== "closed") count++;
+    return count;
+  }
+
   listRooms(now = new Date()): RoomSummary[] {
     return [...this.rooms.values()]
       .filter((room) => room.status !== "closed")
@@ -392,6 +401,18 @@ export class LobbyStore {
   }
 
   createRoom(input: CreateRoomInput, remoteAddress: string, now = new Date()): CreateRoomResult {
+    return this.createWithHash(input, remoteAddress, now, hashPassword);
+  }
+
+  async createRoomAsync(input: CreateRoomInput, remoteAddress: string) {
+    const password = input.password?.trim();
+    if (!password) return this.createRoom(input, remoteAddress);
+    const salt = randomBytes(16).toString("hex");
+    const hash = await derivePassword(password, salt);
+    return this.createWithHash(input, remoteAddress, new Date(), () => salt + ":" + hash.toString("hex"));
+  }
+
+  private createWithHash(input: CreateRoomInput, remoteAddress: string, now: Date, hash: typeof hashPassword): CreateRoomResult {
     const password = input.password?.trim();
     const modList = normalizeModList(input.modList ?? []);
     const hostModInventory = input.hostModInventory === undefined
@@ -413,7 +434,7 @@ export class LobbyStore {
       roomName: input.roomName.trim(),
       hostPlayerName: input.hostPlayerName.trim(),
       requiresPassword: Boolean(password),
-      passwordHash: password ? hashPassword(password) : undefined,
+      passwordHash: password ? hash(password) : undefined,
       status: "open",
       gameMode: input.gameMode.trim(),
       currentPlayers: 1,
@@ -465,6 +486,7 @@ export class LobbyStore {
       roomSettings: { chatEnabled: true },
     };
 
+    this.revision++;
     this.rooms.set(roomId, room);
     this.hostSessions.set(roomId, hostSession);
 
@@ -495,10 +517,33 @@ export class LobbyStore {
   }
 
   joinRoom(roomId: string, input: JoinRoomInput, now = new Date()): JoinRoomResult {
+    return this.joinRoomChecked(roomId, input, verifyPassword, now);
+  }
+
+  // Re-run all room checks after the await. A result is valid only for the
+  // exact room instance and password hash that started this operation.
+  private async passwordVerifier(roomId: string, password: string): Promise<typeof verifyPassword> {
+    const room = this.requireRoom(roomId);
+    const stored = room.passwordHash;
+    if (!stored) return () => false;
+    const [salt, hex] = stored.split(":");
+    if (!salt || !hex) return () => false;
+    const actual = await derivePassword(password, salt);
+    const expected = Buffer.from(hex, "hex");
+    const matches = actual.length === expected.length && timingSafeEqual(actual, expected);
+    return (candidate, hash) => matches && candidate === password && hash === stored && this.rooms.get(roomId) === room;
+  }
+
+  async joinRoomAsync(roomId: string, input: JoinRoomInput) {
+    const verify = await this.passwordVerifier(roomId, input.password ?? "");
+    return this.joinRoomChecked(roomId, input, verify);
+  }
+
+  private joinRoomChecked(roomId: string, input: JoinRoomInput, verify: typeof verifyPassword, now = new Date()): JoinRoomResult {
     const { room, hostSession, availableSavedRunSlots } =
       this.validateJoinCompatibility(roomId, input, true);
 
-    if (room.requiresPassword && !verifyPassword(input.password ?? "", room.passwordHash)) {
+    if (room.requiresPassword && !verify(input.password ?? "", room.passwordHash)) {
       throw new LobbyStoreError(401, "invalid_password", "房间密码错误。");
     }
 
@@ -778,6 +823,15 @@ export class LobbyStore {
   }
 
   modPreflight(roomId: string, input: ModPreflightInput): ModPreflightResult {
+    return this.modPreflightChecked(roomId, input, verifyPassword);
+  }
+
+  async modPreflightAsync(roomId: string, input: ModPreflightInput) {
+    const verify = await this.passwordVerifier(roomId, input.password ?? "");
+    return this.modPreflightChecked(roomId, input, verify);
+  }
+
+  private modPreflightChecked(roomId: string, input: ModPreflightInput, verify: typeof verifyPassword): ModPreflightResult {
     const room = this.requireRoom(roomId);
     this.requireHostSession(roomId);
     const availableSavedRunSlots = getAvailableSavedRunSlots(room);
@@ -792,7 +846,7 @@ export class LobbyStore {
     if (!room.savedRun && room.currentPlayers >= room.maxPlayers) {
       throw new LobbyStoreError(409, "room_full", "该房间已满。");
     }
-    if (room.requiresPassword && !verifyPassword(input.password ?? "", room.passwordHash)) {
+    if (room.requiresPassword && !verify(input.password ?? "", room.passwordHash)) {
       throw new LobbyStoreError(401, "invalid_password", "房间密码错误。");
     }
 
@@ -822,6 +876,7 @@ export class LobbyStore {
 
     room.currentPlayers = clamp(Math.max(1, input.currentPlayers), 1, room.maxPlayers);
     room.status = normalizeStatus(input.status, room.currentPlayers, room.maxPlayers);
+    this.revision++;
     room.lastHeartbeatAt = now;
     hostSession.lastSeenAt = now;
     if (input.connectedPlayerNetIds !== undefined) {
@@ -882,6 +937,7 @@ export class LobbyStore {
       return;
     }
 
+    if (hostSession.relayState !== relayState) this.revision++;
     hostSession.relayState = relayState;
   }
 
@@ -1371,6 +1427,7 @@ export class LobbyStore {
   }
 
   private removeRoom(roomId: string) {
+    this.revision++;
     this.rooms.delete(roomId);
     this.hostSessions.delete(roomId);
     this.clientControlBindings.delete(roomId);
@@ -1563,6 +1620,30 @@ function compareComparableVersions(left: string, right: string) {
   }
 
   return 0;
+}
+
+// Leave capacity in the default libuv pool for unrelated work.
+const passwordQueue: Array<() => void> = [];
+let runningPasswords = 0;
+
+async function derivePassword(password: string, salt: string) {
+  if (runningPasswords >= 2) {
+    if (passwordQueue.length >= 32) {
+      throw new LobbyStoreError(503, "server_busy", "服务繁忙，请稍后再试。");
+    }
+    await new Promise<void>(resolve => passwordQueue.push(resolve));
+  } else {
+    runningPasswords++;
+  }
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      scrypt(password, salt, 64, (error, result) => error ? reject(error) : resolve(result));
+    });
+  } finally {
+    const next = passwordQueue.shift();
+    if (next) next();
+    else runningPasswords--;
+  }
 }
 
 function hashPassword(password: string) {

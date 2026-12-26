@@ -2025,3 +2025,31 @@ test("cleanupExpired respects fresh host control traffic until both signals expi
   assert.deepEqual(store.cleanupExpired(new Date(now.getTime() + 40_000)), []);
   assert.deepEqual(store.cleanupExpired(new Date(now.getTime() + 75_000)), [created.roomId]);
 });
+
+test("async passwords preserve compatibility and revalidate deleted rooms", async () => {
+  const store = new LobbyStore(baseConfig);
+  const created = await store.createRoomAsync(
+    {
+      roomName: "可加入房间",
+      hostPlayerName: "Host",
+      password: "secret",
+      gameMode: "standard",
+      version: "1.2.3",
+      modVersion: "0.5.0",
+      maxPlayers: 4,
+      hostConnectionInfo: {
+        enetPort: 33771,
+        localAddresses: ["192.168.1.10"],
+      },
+    },
+    "203.0.113.10",
+  );
+
+  const input = { playerName: "Guest", password: "secret", version: "1.2.3", modVersion: "0.5.0" };
+  assert.ok(store.joinRoom(created.roomId, input));
+  assert.ok(await store.joinRoomAsync(created.roomId, input));
+  await assert.rejects(store.joinRoomAsync(created.roomId, { ...input, password: "bad" }), { code: "invalid_password" });
+  const pending = store.joinRoomAsync(created.roomId, input);
+  store.deleteRoom(created.roomId, created.hostToken);
+  await assert.rejects(pending, { code: "room_not_found" });
+});
