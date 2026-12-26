@@ -205,3 +205,42 @@ test("isolated relay forwards UDP and releases its port on shutdown", { timeout:
     check.close();
   }
 });
+
+test("relay preserves the wire header, client identity, payload and idle eviction", async () => {
+  const host = dgram.createSocket("udp4");
+  const clients = [dgram.createSocket("udp4"), dgram.createSocket("udp4")];
+  const probe = dgram.createSocket("udp4");
+  await bindSocket(probe);
+  const port = probe.address().port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  const manager = new RoomRelayManager({
+    bindHost: "127.0.0.1", portStart: port, portEnd: port, hostIdleMs: 10000, clientIdleMs: 5000,
+  }, () => {});
+  try {
+    await Promise.all([host, ...clients].map(bindSocket));
+    assert.ok(await manager.allocateRoom("room", "secret", "127.0.0.1"));
+    await sendBuffer(host, buildHostRegister("secret"), port, "127.0.0.1");
+    for (let i = 0; i < 100 && !manager.getRoomStatus("room").hasActiveHost; i++) await sleep(10);
+    const ids: number[] = [];
+    for (const index of [0, 1, 0]) {
+      const payload = Buffer.from([0, 255, index, ids.length]);
+      const packet = once(host, "message", { signal: AbortSignal.timeout(2000) });
+      await sendBuffer(clients[index]!, payload, port, "127.0.0.1");
+      const [wire] = await packet;
+      assert.deepEqual(wire.subarray(0, 7), Buffer.from("STS2R1\x03"));
+      assert.deepEqual(wire.subarray(11), payload);
+      ids.push(wire.readUInt32BE(7));
+      wire[6] = 2;
+      const reply = once(clients[index]!, "message", { signal: AbortSignal.timeout(2000) });
+      await sendBuffer(host, wire, port, "127.0.0.1");
+      assert.deepEqual((await reply)[0], payload);
+    }
+    assert.equal(ids[0], ids[2]);
+    assert.notEqual(ids[0], ids[1]);
+    manager["sessions"].get("room")!.cleanup(Date.now() + 6000);
+    assert.equal(manager.getRoomStatus("room").clientCount, 0);
+  } finally {
+    manager.close();
+    for (const socket of [host, ...clients]) socket.close();
+  }
+});

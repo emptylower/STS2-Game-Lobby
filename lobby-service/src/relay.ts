@@ -37,6 +37,7 @@ export interface RelayTrafficSnapshot {
 interface ClientBinding {
   endpoint: RemoteInfo;
   clientId: number;
+  readonly header: Buffer;
   lastSeenAt: number;
 }
 
@@ -48,7 +49,7 @@ interface ParsedHostMessage {
 }
 
 class RoomRelaySession {
-  private readonly clientsByKey = new Map<string, ClientBinding>();
+  private readonly clientsByAddress = new Map<string, Map<number, ClientBinding>>();
   private readonly clientsById = new Map<number, ClientBinding>();
   private readonly socket: dgram.Socket;
   private advertisedHost = "";
@@ -135,24 +136,27 @@ class RoomRelaySession {
       this.hostLastSeenAt = 0;
     }
 
-    for (const [key, client] of this.clientsByKey.entries()) {
+    for (const client of this.clientsById.values()) {
       if (now - client.lastSeenAt <= this.config.clientIdleMs) {
         continue;
       }
 
-      this.clientsByKey.delete(key);
+      const { address, port } = client.endpoint;
+      const ports = this.clientsByAddress.get(address)!;
+      ports.delete(port);
+      if (!ports.size) this.clientsByAddress.delete(address);
       this.clientsById.delete(client.clientId);
       this.logEvent({
         phase: "relay_client_idle",
         roomId: this.roomId,
-        detail: `clientId=${client.clientId} endpoint=${key}`,
+        detail: `clientId=${client.clientId} endpoint=${address}:${port}`,
       });
     }
   }
 
   close() {
     this.socket.close();
-    this.clientsByKey.clear();
+    this.clientsByAddress.clear();
     this.clientsById.clear();
     this.hostEndpoint = undefined;
     this.hostLastSeenAt = 0;
@@ -222,28 +226,34 @@ class RoomRelaySession {
       return;
     }
 
-    const clientKey = `${remote.address}:${remote.port}`;
-    let client = this.clientsByKey.get(clientKey);
+    let ports = this.clientsByAddress.get(remote.address);
+    if (!ports) {
+      ports = new Map();
+      this.clientsByAddress.set(remote.address, ports);
+    }
+    let client = ports.get(remote.port);
     if (!client) {
+      const clientId = this.nextClientId++;
       client = {
         endpoint: remote,
-        clientId: this.nextClientId++,
+        clientId,
+        header: encodeClientHeader(clientId),
         lastSeenAt: Date.now(),
       };
-      this.clientsByKey.set(clientKey, client);
+      ports.set(remote.port, client);
       this.clientsById.set(client.clientId, client);
       this.logEvent({
         phase: "relay_client_connected",
         roomId: this.roomId,
-        detail: `clientId=${client.clientId} endpoint=${clientKey}`,
+        detail: `clientId=${client.clientId} endpoint=${remote.address}:${remote.port}`,
       });
     } else {
       client.lastSeenAt = Date.now();
     }
 
-    const envelope = encodeClientData(client.clientId, message);
-    this.recordTraffic(envelope.byteLength);
-    this.socket.send(envelope, this.hostEndpoint.port, this.hostEndpoint.address);
+    // One datagram. Neither buffer is mutated while asynchronous sends are pending.
+    this.recordTraffic(client.header.byteLength + message.byteLength);
+    this.socket.send([client.header, message], this.hostEndpoint.port, this.hostEndpoint.address);
   }
 }
 
@@ -418,7 +428,7 @@ function sameEndpoint(left: RemoteInfo | undefined, right: RemoteInfo) {
 }
 
 function parseHostMessage(buffer: Buffer): ParsedHostMessage | null {
-  if (buffer.length < MAGIC.length + 1 || !buffer.subarray(0, MAGIC.length).equals(MAGIC)) {
+  if (buffer.length < MAGIC.length + 1 || buffer.compare(MAGIC, 0, MAGIC.length, 0, MAGIC.length) !== 0) {
     return null;
   }
 
@@ -456,10 +466,10 @@ function parseHostMessage(buffer: Buffer): ParsedHostMessage | null {
   return null;
 }
 
-function encodeClientData(clientId: number, payload: Buffer) {
+function encodeClientHeader(clientId: number) {
   const header = Buffer.allocUnsafe(MAGIC.length + 5);
   MAGIC.copy(header, 0);
   header.writeUInt8(MESSAGE_TYPE_CLIENT_DATA, MAGIC.length);
   header.writeUInt32BE(clientId >>> 0, MAGIC.length + 1);
-  return Buffer.concat([header, payload]);
+  return header;
 }
