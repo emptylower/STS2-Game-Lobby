@@ -2065,3 +2065,57 @@ test("password queue rejects overflow with 503 and recovers when drained", async
   assert.ok((await create()).roomId);
   assert.equal(store.countVisibleRooms(), 35);
 });
+
+test("timestamp-only heartbeat preserves the short list cache, expiry still follows latest liveness", () => {
+  const store = new LobbyStore(baseConfig);
+  const { roomId, hostToken } = store.createRoom({
+    roomName: "Cache", hostPlayerName: "Host", gameMode: "standard",
+    version: "1.2.3", modVersion: "0.5.0", maxPlayers: 4, hostConnectionInfo: { enetPort: 33771 },
+  }, "203.0.113.10", new Date(0));
+  const beat = { hostToken, currentPlayers: 2, status: "open" as const };
+  store.heartbeat(roomId, beat, new Date(100));
+  const revision = store.listRevision;
+  store.heartbeat(roomId, beat, new Date(30000));
+  assert.equal(store.listRevision, revision);
+  assert.equal(store.listRooms()[0]?.lastHeartbeatAt.getTime(), 30000);
+  store.heartbeat(roomId, { ...beat, currentPlayers: 3 }, new Date(31000));
+  assert.ok(store.listRevision > revision);
+  assert.deepEqual(store.cleanupExpired(new Date(35001)), []);
+  assert.deepEqual(store.cleanupExpired(new Date(66000)), []);
+  assert.deepEqual(store.cleanupExpired(new Date(66001), () => true), []);
+  assert.deepEqual(store.cleanupExpired(new Date(66001)), [roomId]);
+});
+
+test("new ticket can advance an existing room cleanup deadline", () => {
+  const store = new LobbyStore({ ...baseConfig, ticketTtlMs: 10000 });
+  const { roomId } = createBasicRoom(store);
+  store.cleanupExpired();
+  const ticket = store.joinRoom(roomId, basicJoinInput());
+  store.cleanupExpired(new Date(ticket.expiresAt.getTime() - 1));
+  assert.ok(store.hasTicketForRoom(roomId, ticket.ticketId));
+  store.cleanupExpired(ticket.expiresAt);
+  assert.equal(store.hasTicketForRoom(roomId, ticket.ticketId), false);
+  assert.equal(store.countVisibleRooms(), 1);
+});
+
+test("saved slot changes invalidate cached room views even at equal player counts", () => {
+  const store = new LobbyStore(baseConfig);
+  const { roomId, hostToken } = store.createRoom({
+    roomName: "Slots", hostPlayerName: "Host", gameMode: "standard",
+    version: "1.2.3", modVersion: "0.5.0", maxPlayers: 4, hostConnectionInfo: { enetPort: 33771 },
+    savedRun: {
+      saveKey: "slot", connectedPlayerNetIds: ["1", "2"],
+      slots: ["1", "2", "3"].map(netId => ({
+        netId, characterId: "IRONCLAD", characterName: "Test", isHost: netId === "1",
+      })),
+    },
+  }, "203.0.113.10");
+  const beat = { hostToken, currentPlayers: 2, status: "open" as const, connectedPlayerNetIds: ["1", "2"] };
+  store.heartbeat(roomId, beat);
+  const revision = store.listRevision;
+  store.heartbeat(roomId, beat);
+  assert.equal(store.listRevision, revision);
+  store.heartbeat(roomId, { ...beat, connectedPlayerNetIds: ["1", "3"] });
+  assert.ok(store.listRevision > revision);
+  assert.deepEqual(store.listRooms()[0]?.savedRun?.slots.map(slot => slot.isConnected), [true, false, true]);
+});

@@ -372,6 +372,8 @@ export class LobbyStore {
     };
   }
 
+  // Lower bound only: heartbeats and removals may postpone but never hide a deadline.
+  private nextCleanupAt = Infinity;
   private revision = 0;
   get listRevision() { return this.revision; }
 
@@ -487,6 +489,7 @@ export class LobbyStore {
     };
 
     this.revision++;
+    this.nextCleanupAt = Math.min(this.nextCleanupAt, now.getTime() + this.config.heartbeatTimeoutMs + 1);
     this.rooms.set(roomId, room);
     this.hostSessions.set(roomId, hostSession);
 
@@ -609,6 +612,7 @@ export class LobbyStore {
       ...(input.nativeBusTypeId === undefined ? {} : { nativeBusTypeId: input.nativeBusTypeId }),
       ...(input.registryFingerprint === undefined ? {} : { registryFingerprint: input.registryFingerprint.trim() }),
     };
+    this.nextCleanupAt = Math.min(this.nextCleanupAt, ticket.expiresAt.getTime());
     this.tickets.set(ticket.ticketId, ticket);
 
     const hostNativeBusTypeId = room.protocolSelection.nativeBusTypeId;
@@ -874,16 +878,22 @@ export class LobbyStore {
     const hostSession = this.requireHostSession(roomId);
     this.assertHostToken(hostSession, input.hostToken);
 
-    room.currentPlayers = clamp(Math.max(1, input.currentPlayers), 1, room.maxPlayers);
-    room.status = normalizeStatus(input.status, room.currentPlayers, room.maxPlayers);
-    this.revision++;
+    const players = clamp(Math.max(1, input.currentPlayers), 1, room.maxPlayers);
+    const status = normalizeStatus(input.status, players, room.maxPlayers);
+    // Timestamp-only updates can wait for the list view's 500 ms TTL.
+    if (players !== room.currentPlayers || status !== room.status) this.revision++;
+    room.currentPlayers = players;
+    room.status = status;
     room.lastHeartbeatAt = now;
     hostSession.lastSeenAt = now;
     if (input.connectedPlayerNetIds !== undefined) {
       const connectedPlayerNetIds = normalizeNetIdList(input.connectedPlayerNetIds);
       hostSession.reportedPlayerNetIds = new Set(connectedPlayerNetIds);
       hostSession.reportedBindingSequence = this.nextClientControlBindingSequence;
-      if (room.savedRun) {
+      const previous = room.savedRun?.connectedPlayerNetIds;
+      if (room.savedRun && previous && (previous.length !== connectedPlayerNetIds.length ||
+        previous.some((id, index) => id !== connectedPlayerNetIds[index]))) {
+        this.revision++;
         room.savedRun.connectedPlayerNetIds = connectedPlayerNetIds;
         room.savedRun.slots = room.savedRun.slots.map((slot) => ({
           ...slot,
@@ -904,25 +914,29 @@ export class LobbyStore {
     now = new Date(),
     shouldRetainRoom: (roomId: string) => boolean = () => false,
   ) {
+    const time = now.getTime();
+    if (time < this.nextCleanupAt) return [];
+    let next = Infinity;
     const deletedRoomIds: string[] = [];
     for (const room of this.rooms.values()) {
-      const hostSession = this.hostSessions.get(room.roomId);
-      const roomExpired = now.getTime() - room.lastHeartbeatAt.getTime() > this.config.heartbeatTimeoutMs;
-      const hostExpired = hostSession
-        ? now.getTime() - hostSession.lastSeenAt.getTime() > this.config.heartbeatTimeoutMs
-        : true;
-      if ((!hostSession || (roomExpired && hostExpired)) && !shouldRetainRoom(room.roomId)) {
+      const host = this.hostSessions.get(room.roomId);
+      const deadline = host
+        ? Math.max(room.lastHeartbeatAt.getTime(), host.lastSeenAt.getTime()) + this.config.heartbeatTimeoutMs + 1
+        : time;
+      if (time >= deadline && !shouldRetainRoom(room.roomId)) {
         this.removeRoom(room.roomId);
         deletedRoomIds.push(room.roomId);
+      } else {
+        // An overdue room kept alive by UDP must be checked again on the next call.
+        next = Math.min(next, deadline);
       }
     }
-
     for (const ticket of this.tickets.values()) {
-      if (ticket.expiresAt.getTime() <= now.getTime()) {
-        this.tickets.delete(ticket.ticketId);
-      }
+      const deadline = ticket.expiresAt.getTime();
+      if (deadline <= time) this.tickets.delete(ticket.ticketId);
+      else next = Math.min(next, deadline);
     }
-
+    this.nextCleanupAt = next;
     return deletedRoomIds;
   }
 
