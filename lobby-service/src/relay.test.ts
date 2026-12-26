@@ -89,6 +89,9 @@ test("relay traffic snapshot reports active sessions and bytes in window", async
     assert.equal(snapshot.activeClients, 1);
     assert.ok(snapshot.totalBytesInWindow > payload.byteLength);
     assert.ok(snapshot.currentBandwidthMbps > 0);
+    assert.ok(snapshot.inboundMbps > 0);
+    assert.ok(snapshot.outboundMbps > 0);
+    assert.ok(snapshot.currentBandwidthMbps > snapshot.outboundMbps);
   } finally {
     hostSocket.close();
     clientSocket.close();

@@ -27,7 +27,7 @@ export class RollingBandwidthMeter {
   getSnapshot(now = Date.now()): RollingBandwidthSnapshot {
     this.advance(now);
     return {
-      currentBandwidthMbps: roundMbps((this.total * 8) / (this.windowMs / 1000) / 1_000_000),
+      currentBandwidthMbps: windowMbps(this.total, this.windowMs),
       totalBytesInWindow: this.total,
       windowMs: this.windowMs,
     };
@@ -48,6 +48,7 @@ export class RollingBandwidthMeter {
   }
 }
 
-function roundMbps(value: number) {
+export function windowMbps(bytes: number, windowMs: number) {
+  const value = (bytes * 8) / (windowMs / 1000) / 1_000_000;
   return Math.round(value * 100) / 100;
 }

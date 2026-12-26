@@ -13,7 +13,7 @@ export type Reply =
   | { type: "snapshot"; traffic: RelayTrafficSnapshot; rooms: [string, Status][] };
 
 const emptyStatus = { hasSession: false, hasActiveHost: false, activeHostDetail: null, clientCount: 0 };
-const emptyTraffic = { currentBandwidthMbps: 0, totalBytesInWindow: 0, windowMs: 30000, activeRooms: 0, activeHosts: 0, activeClients: 0 };
+const emptyTraffic = { inboundMbps: 0, outboundMbps: 0, currentBandwidthMbps: 0, totalBytesInWindow: 0, windowMs: 30000, activeRooms: 0, activeHosts: 0, activeClients: 0 };
 
 // IPC carries room lifecycle messages and aggregate stats only. UDP stays in the child.
 export class RelayProcess {

@@ -1,5 +1,5 @@
 import dgram, { type RemoteInfo } from "node:dgram";
-import { RollingBandwidthMeter } from "./rolling-bandwidth.js";
+import { RollingBandwidthMeter, windowMbps } from "./rolling-bandwidth.js";
 
 const MAGIC = Buffer.from("STS2R1", "ascii");
 const MESSAGE_TYPE_HOST_REGISTER = 1;
@@ -26,6 +26,8 @@ export interface RelayLogEvent {
 }
 
 export interface RelayTrafficSnapshot {
+  inboundMbps: number;
+  outboundMbps: number;
   currentBandwidthMbps: number;
   totalBytesInWindow: number;
   windowMs: number;
@@ -64,7 +66,8 @@ class RoomRelaySession {
     private readonly bindHost: string,
     private readonly config: RelayManagerConfig,
     private readonly logEvent: (event: RelayLogEvent) => void,
-    private readonly recordTraffic: (bytes: number) => void,
+    private readonly inbound: RollingBandwidthMeter,
+    private readonly outbound: RollingBandwidthMeter,
   ) {
     this.socket = dgram.createSocket("udp4");
     this.socket.on("message", (message, remote) => {
@@ -163,7 +166,7 @@ class RoomRelaySession {
   }
 
   private handleMessage(message: Buffer, remote: RemoteInfo) {
-    this.recordTraffic(message.byteLength);
+    this.inbound.recordBytes(message.byteLength);
     const parsed = parseHostMessage(message);
     if (parsed) {
       this.handleHostMessage(parsed, remote);
@@ -217,7 +220,7 @@ class RoomRelaySession {
     }
 
     client.lastSeenAt = Date.now();
-    this.recordTraffic(message.payload.byteLength);
+    this.outbound.recordBytes(message.payload.byteLength);
     this.socket.send(message.payload, client.endpoint.port, client.endpoint.address);
   }
 
@@ -252,7 +255,7 @@ class RoomRelaySession {
     }
 
     // One datagram. Neither buffer is mutated while asynchronous sends are pending.
-    this.recordTraffic(client.header.byteLength + message.byteLength);
+    this.outbound.recordBytes(client.header.byteLength + message.byteLength);
     this.socket.send([client.header, message], this.hostEndpoint.port, this.hostEndpoint.address);
   }
 }
@@ -261,7 +264,8 @@ export class RoomRelayManager {
   private readonly sessions = new Map<string, RoomRelaySession>();
   private readonly portsInUse = new Set<number>();
   private cleanupTimer: NodeJS.Timeout | null = null;
-  private readonly bandwidthMeter = new RollingBandwidthMeter(30_000);
+  private readonly inbound = new RollingBandwidthMeter();
+  private readonly outbound = new RollingBandwidthMeter();
 
   constructor(
     private readonly config: RelayManagerConfig,
@@ -301,7 +305,7 @@ export class RoomRelayManager {
       this.portsInUse.add(port);
       const session = new RoomRelaySession(
         roomId, hostToken, port, this.config.bindHost, this.config, this.logEvent,
-        bytes => this.bandwidthMeter.recordBytes(bytes),
+        this.inbound, this.outbound,
       );
       try {
         await session.bind();
@@ -392,11 +396,22 @@ export class RoomRelayManager {
   }
 
   getCurrentBandwidthMbps(now = Date.now()) {
-    return this.bandwidthMeter.getSnapshot(now).currentBandwidthMbps;
+    return this.bandwidthSnapshot(now).currentBandwidthMbps;
+  }
+
+  private bandwidthSnapshot(now: number) {
+    const input = this.inbound.getSnapshot(now);
+    const output = this.outbound.getSnapshot(now);
+    const totalBytesInWindow = input.totalBytesInWindow + output.totalBytesInWindow;
+    return {
+      inboundMbps: input.currentBandwidthMbps, outboundMbps: output.currentBandwidthMbps,
+      currentBandwidthMbps: windowMbps(totalBytesInWindow, input.windowMs),
+      totalBytesInWindow, windowMs: input.windowMs,
+    };
   }
 
   getTrafficSnapshot(now = Date.now()): RelayTrafficSnapshot {
-    const bandwidthSnapshot = this.bandwidthMeter.getSnapshot(now);
+    const bandwidthSnapshot = this.bandwidthSnapshot(now);
     let activeHosts = 0;
     let activeClients = 0;
 
@@ -409,9 +424,7 @@ export class RoomRelayManager {
     }
 
     return {
-      currentBandwidthMbps: bandwidthSnapshot.currentBandwidthMbps,
-      totalBytesInWindow: bandwidthSnapshot.totalBytesInWindow,
-      windowMs: bandwidthSnapshot.windowMs,
+      ...bandwidthSnapshot,
       activeRooms: this.sessions.size,
       activeHosts,
       activeClients,

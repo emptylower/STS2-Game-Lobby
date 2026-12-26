@@ -4332,11 +4332,65 @@ test("rooms cache separates public and privileged saved slots and invalidates on
       assert.equal(response.status, 200);
       assert.equal((await response.text()).includes("PrivateName"), trusted);
     }
+    const gz = await fetch(base, { headers: { ...headers, "accept-encoding": "gzip" } });
+    assert.equal(gz.headers.get("content-encoding"), "gzip");
+    assert.match(gz.headers.get("vary")!, /Accept-Encoding/i);
+    const text = await gz.text();
+    const tag = gz.headers.get("etag")!;
+    assert.ok(tag);
+    const plain = await fetch(base, { headers: { ...headers, "accept-encoding": "gzip;q=0, identity" } });
+    assert.equal(plain.headers.get("content-encoding"), null);
+    assert.equal(await plain.text(), text);
+    const conditional = { "accept-encoding": "gzip", "if-none-match": tag, "cache-control": "max-age=0" };
+    const hit = await fetch(base, { headers: { ...headers, ...conditional } });
+    assert.equal(hit.status, 304);
+    assert.equal(await hit.text(), "");
+    const publicView = await fetch(base, { headers: conditional });
+    assert.equal(publicView.status, 200);
+    assert.ok(!(await publicView.text()).includes("PrivateName"));
     const removed = await fetch(base + "/" + roomId, {
       method: "DELETE", headers, body: JSON.stringify({ hostToken }),
     });
     assert.ok(removed.ok);
-    assert.deepEqual(await (await fetch(base)).json(), []);
+    const changed = await fetch(base, { headers: { ...headers, ...conditional } });
+    assert.equal(changed.status, 200);
+    assert.deepEqual(await changed.json(), []);
+  } finally {
+    await service.close();
+    cleanupTempDir(config);
+  }
+});
+
+test("room guard counts encoded HTTP bodies while keeping relay-only counters separate", async () => {
+  const config = testConfig({ publicDetailedHealthEnabled: true, publicRoomListEnabled: true });
+  writeFileSync(config.serverAdminStateFile, JSON.stringify({ publicListingEnabled: true, bandwidthCapacityMbps: 0.01 }));
+  const service = await createLobbyService(config);
+  try {
+    const base = "http://127.0.0.1:" + (await service.start()).port;
+    const create = () => fetch(base + "/rooms", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ roomName: "Bandwidth", hostPlayerName: "Host", gameMode: "standard",
+        version: "1.0.0", modVersion: "0.5.5", maxPlayers: 4, hostConnectionInfo: { enetPort: 7777 } }),
+    });
+    const room = await create();
+    assert.equal(room.status, 201);
+    let total = Number(room.headers.get("content-length"));
+    await room.arrayBuffer();
+    for (let i = 0; i < 75; i++) {
+      const res = await fetch(base + "/rooms", { headers: { "accept-encoding": "gzip" } });
+      assert.equal(res.headers.get("content-encoding"), "gzip");
+      total += Number(res.headers.get("content-length"));
+      await res.arrayBuffer();
+    }
+    const health = await (await fetch(base + "/health")).json() as {
+      currentBandwidthMbps: number; relayTrafficBytesInWindow: number; createRoomGuardStatus: string;
+    };
+    assert.equal(health.relayTrafficBytesInWindow, 0);
+    assert.equal(health.currentBandwidthMbps, Math.round(total * 8 / 300000) / 100);
+    assert.equal(health.createRoomGuardStatus, "block");
+    const blocked = await create();
+    assert.equal(blocked.status, 503);
+    assert.equal((await blocked.json() as {code: string}).code, "server_bandwidth_near_capacity");
   } finally {
     await service.close();
     cleanupTempDir(config);
