@@ -266,6 +266,8 @@ lobby-service/src/peer/prober.ts
 lobby-service/src/peer/seeds-loader.ts
 lobby-service/src/peer/store.ts
 lobby-service/src/peer/types.ts
+lobby-service/src/relay-child.ts
+lobby-service/src/relay-process.ts
 lobby-service/src/relay.ts
 lobby-service/src/rolling-bandwidth.ts
 lobby-service/src/room-cleanup.ts
