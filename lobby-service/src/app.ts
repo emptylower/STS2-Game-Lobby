@@ -1,3 +1,4 @@
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { readFileSync } from "node:fs";
@@ -261,6 +262,9 @@ export async function createLobbyService(
   dependencies: LobbyServiceDependencies = createProductionDependencies(),
 ): Promise<LobbyService> {
   const env = config;
+  const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  let lastReport = 0;
+  let expiredRooms = 0;
   const peerEnv = env.peer;
   const roomPeers = new Map<string, Set<ControlPeer>>();
 
@@ -1863,7 +1867,22 @@ export async function createLobbyService(
         port: addressInfo.port,
       };
 
+      loopDelay.enable();
+      lastReport = performance.now();
       cleanupInterval = setInterval(() => {
+        if (performance.now() - lastReport >= 30_000) {
+          const traffic = relayManager.getTrafficSnapshot();
+          console.log("[lobby] performance", JSON.stringify({
+            loopP99Ms: Math.round(loopDelay.percentile(99) / 1e6),
+            loopMaxMs: Math.round(loopDelay.max / 1e6),
+            rssMiB: Math.round(process.memoryUsage().rss / 1048576),
+            rooms: store.countVisibleRooms(), expiredRooms, relayHosts: traffic.activeHosts,
+            relayClients: traffic.activeClients, relayCombinedMbps: traffic.currentBandwidthMbps,
+          }));
+          lastReport = performance.now();
+          expiredRooms = 0;
+          loopDelay.reset();
+        }
         cleanupExpiredRoomsNow();
         cleanupExpiredServerAdminSessions();
 
@@ -1923,6 +1942,7 @@ export async function createLobbyService(
     await aiModeration.close();
 
     try {
+      loopDelay.disable();
       relayManager.close();
     } catch {
       // best-effort cleanup after partial start
@@ -1969,6 +1989,7 @@ export async function createLobbyService(
       return;
     }
     closed = true;
+    loopDelay.disable();
     started = false;
     boundAddress = null;
     serviceUpdateManager.stop();
@@ -2148,6 +2169,7 @@ export async function createLobbyService(
       closeRoomSockets,
       log: (message) => console.log(message),
     }, now);
+    expiredRooms += deletedRoomIds.length;
     return deletedRoomIds;
   }
 

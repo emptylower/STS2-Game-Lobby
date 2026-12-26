@@ -3458,7 +3458,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
         catch (LobbyServiceException ex)
         {
-            _consecutiveRefreshFailures++;
+            ScheduleRefreshRetry();
             _lastLobbyRttMs = -1d;
             GD.Print($"sts2_lan_connect overlay: refresh failed with lobby error {ex.Code} - {ex.Message}");
             EnsureAnnouncementFallback();
@@ -3475,7 +3475,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
         catch (Exception ex)
         {
-            _consecutiveRefreshFailures++;
+            ScheduleRefreshRetry();
             _lastLobbyRttMs = -1d;
             GD.Print($"sts2_lan_connect overlay: refresh failed with exception {ex.Message}");
             EnsureAnnouncementFallback();
@@ -3496,6 +3496,20 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             GD.Print("sts2_lan_connect overlay: refresh finished");
             UpdateActionButtons();
         }
+    }
+
+    private void ScheduleRefreshRetry()
+    {
+        _consecutiveRefreshFailures++;
+        double delay = _consecutiveRefreshFailures switch
+        {
+            1 => 10d,
+            2 => 15d,
+            3 => 25d,
+            _ => 30d
+        };
+        // Only automatic refresh observes this delay. Manual refresh stays available.
+        _timeUntilAutoRefresh = delay * (0.9d + System.Random.Shared.NextDouble() * 0.2d);
     }
 
     private async Task<(bool Success, IReadOnlyList<LobbyAnnouncementItem> Items)> FetchAnnouncementsSafeAsync(
