@@ -259,6 +259,7 @@ export class RoomRelayManager {
   ) {}
 
   start() {
+    this.closed = false;
     if (this.cleanupTimer) {
       return;
     }
@@ -273,7 +274,7 @@ export class RoomRelayManager {
 
   private closed = false;
 
-  async allocateRoom(roomId: string, hostToken: string, advertisedHost: string) {
+  async allocateRoom(roomId: string, hostToken: string, advertisedHost: string, preferredPort?: number) {
     if (this.closed) return null;
     const existing = this.sessions.get(roomId);
     if (existing) {
@@ -281,47 +282,44 @@ export class RoomRelayManager {
       return existing.getEndpoint();
     }
 
-    const port = this.reservePort();
-    if (port == null) {
+    // Try each candidate at most once. The OS may already own a port that
+    // is free in our in-memory set. Recovery must keep the original port.
+    const end = preferredPort ?? this.config.portEnd;
+    for (let port = preferredPort ?? this.config.portStart; port <= end; port++) {
+      if (this.closed) return null;
+      if (port < this.config.portStart || port > this.config.portEnd || this.portsInUse.has(port)) continue;
+      this.portsInUse.add(port);
+      const session = new RoomRelaySession(
+        roomId, hostToken, port, this.config.bindHost, this.config, this.logEvent,
+        bytes => this.bandwidthMeter.recordBytes(bytes),
+      );
+      try {
+        await session.bind();
+      } catch (error) {
+        this.portsInUse.delete(port);
+        session.close();
+        if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") continue;
+        break;
+      }
+      if (this.closed || this.sessions.has(roomId)) {
+        session.close();
+        this.portsInUse.delete(port);
+        return this.sessions.get(roomId)?.getEndpoint() ?? null;
+      }
+      session.setAdvertisedHost(advertisedHost);
+      this.sessions.set(roomId, session);
       this.logEvent({
-        phase: "relay_allocation_failed",
+        phase: "relay_allocated",
         roomId,
-        detail: `no free UDP port in range ${this.config.portStart}-${this.config.portEnd}`,
+        detail: `udp://${advertisedHost}:${port}`,
       });
-      return null;
+      return session.getEndpoint();
     }
-
-    const session = new RoomRelaySession(
-      roomId,
-      hostToken,
-      port,
-      this.config.bindHost,
-      this.config,
-      this.logEvent,
-      (bytes) => {
-        this.bandwidthMeter.recordBytes(bytes);
-      },
-    );
-    try {
-      await session.bind();
-    } catch {
-      this.portsInUse.delete(port);
-      session.close();
-      return null;
-    }
-    if (this.closed || this.sessions.has(roomId)) {
-      session.close();
-      this.portsInUse.delete(port);
-      return this.sessions.get(roomId)?.getEndpoint() ?? null;
-    }
-    session.setAdvertisedHost(advertisedHost);
-    this.sessions.set(roomId, session);
     this.logEvent({
-      phase: "relay_allocated",
-      roomId,
-      detail: `udp://${advertisedHost}:${port}`,
+      phase: "relay_allocation_failed", roomId,
+      detail: "no usable UDP port in configured range",
     });
-    return session.getEndpoint();
+    return null;
   }
 
   getRoomEndpoint(roomId: string, advertisedHost: string) {
@@ -408,19 +406,6 @@ export class RoomRelayManager {
       activeHosts,
       activeClients,
     };
-  }
-
-  private reservePort() {
-    for (let port = this.config.portStart; port <= this.config.portEnd; port += 1) {
-      if (this.portsInUse.has(port)) {
-        continue;
-      }
-
-      this.portsInUse.add(port);
-      return port;
-    }
-
-    return null;
   }
 }
 

@@ -56,6 +56,7 @@ export interface LobbyServiceConfig {
   heartbeatTimeoutMs: number;
   ticketTtlMs: number;
   wsPath: string;
+  relayProcessEnabled?: boolean;
   relayBindHost: string;
   relayPublicHost: string;
   relayPortStart: number;
@@ -117,6 +118,7 @@ export function loadLobbyServiceConfig(source: NodeJS.ProcessEnv): LobbyServiceC
     heartbeatTimeoutMs: parseLegacyInteger(source, "HEARTBEAT_TIMEOUT_SECONDS", 35) * 1000,
     ticketTtlMs: parseLegacyInteger(source, "TICKET_TTL_SECONDS", 120) * 1000,
     wsPath: parseWebSocketPath(source.WS_PATH ?? "/control"),
+    relayProcessEnabled: parseBoolean(source, "RELAY_PROCESS_ENABLED", false),
     relayBindHost: source.RELAY_BIND_HOST ?? host,
     relayPublicHost: source.RELAY_PUBLIC_HOST ?? "",
     relayPortStart: parseLegacyInteger(source, "RELAY_PORT_START", 39000),

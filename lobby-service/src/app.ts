@@ -34,6 +34,7 @@ import type {
   AiModerationProtocol,
   ModerationSurface,
 } from "./moderation/ai-types.js";
+import { RelayProcess } from "./relay-process.js";
 import { RoomRelayManager } from "./relay.js";
 import { cleanupExpiredRooms } from "./room-cleanup.js";
 import {
@@ -287,7 +288,8 @@ export async function createLobbyService(
       roomSessionId,
     ),
   });
-  const relayManager = new RoomRelayManager(
+  const Relay = env.relayProcessEnabled ? RelayProcess : RoomRelayManager;
+  const relayManager = new Relay(
     {
       bindHost: env.relayBindHost,
       portStart: env.relayPortStart,
@@ -597,6 +599,7 @@ export async function createLobbyService(
     console.log(`[chat] ticket issued expiresAt=${issued.expiresAt}`);
   });
 
+  const pendingRelays = new Set<string>();
   const roomViews = new Map<boolean, { revision: number; expires: number; json: string }>();
   app.get("/rooms", (req, res) => {
     cleanupExpiredRoomsNow();
@@ -608,7 +611,9 @@ export async function createLobbyService(
     const now = performance.now();
     let view = roomViews.get(trustedView);
     if (!view || view.revision !== store.listRevision || view.expires <= now) {
-      const json = JSON.stringify(store.listRooms().map(room => toRoomListView(room, trustedView)));
+      const json = JSON.stringify(store.listRooms()
+        .filter(room => !pendingRelays.has(room.roomId))
+        .map(room => toRoomListView(room, trustedView)));
       view = { revision: store.listRevision, expires: now + 500, json };
       roomViews.set(trustedView, view);
     }
@@ -732,7 +737,12 @@ export async function createLobbyService(
         roomId: room.roomId,
         hostToken: room.hostToken,
       };
-      const relayEndpoint = await relayManager.allocateRoom(room.roomId, room.hostToken, resolveAdvertisedRelayHost(req));
+      pendingRelays.add(room.roomId);
+      const relayEndpoint = await relayManager.allocateRoom(room.roomId, room.hostToken, resolveAdvertisedRelayHost(req))
+        .finally(() => {
+          pendingRelays.delete(room.roomId);
+          roomViews.clear();
+        });
       assertRelayCreateReady(env.connectionStrategy, relayEndpoint != null);
       if (relayEndpoint) {
         room.relayEndpoint = relayEndpoint;
@@ -1943,7 +1953,7 @@ export async function createLobbyService(
 
     try {
       loopDelay.disable();
-      relayManager.close();
+      await relayManager.close();
     } catch {
       // best-effort cleanup after partial start
     }
@@ -2047,7 +2057,7 @@ export async function createLobbyService(
       chatWss.close(() => resolve());
     });
 
-    relayManager.close();
+    await relayManager.close();
 
     await closeHttpServerAndConnections();
   }

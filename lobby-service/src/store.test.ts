@@ -2053,3 +2053,15 @@ test("async passwords preserve compatibility and revalidate deleted rooms", asyn
   store.deleteRoom(created.roomId, created.hostToken);
   await assert.rejects(pending, { code: "room_not_found" });
 });
+test("password queue rejects overflow with 503 and recovers when drained", async () => {
+  const store = new LobbyStore(baseConfig);
+  const create = () => store.createRoomAsync({
+    roomName: "Queue", hostPlayerName: "Host", password: "secret", gameMode: "standard",
+    version: "1.2.3", modVersion: "0.5.0", maxPlayers: 4, hostConnectionInfo: { enetPort: 33771 },
+  }, "203.0.113.10");
+  const pending = Array.from({ length: 34 }, create);
+  await assert.rejects(create(), { statusCode: 503, code: "server_busy" });
+  await Promise.all(pending);
+  assert.ok((await create()).roomId);
+  assert.equal(store.countVisibleRooms(), 35);
+});

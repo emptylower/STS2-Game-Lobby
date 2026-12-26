@@ -1,3 +1,5 @@
+import { RelayProcess } from "./relay-process.js";
+import { once } from "node:events";
 import assert from "node:assert/strict";
 import dgram from "node:dgram";
 import test from "node:test";
@@ -74,8 +76,9 @@ test("relay traffic snapshot reports active sessions and bytes in window", async
     assert.equal(snapshot.activeClients, 0);
     assert.ok(snapshot.totalBytesInWindow > 0);
 
-    const payload = Buffer.alloc(4_096, 0x42);
-    for (let index = 0; index < 40; index += 1) {
+    // Keep the same 160 KiB workload without relying on IP fragmentation.
+    const payload = Buffer.alloc(1_024, 0x42);
+    for (let index = 0; index < 160; index += 1) {
       await sendBuffer(clientSocket, payload, endpoint!.port, endpoint!.host);
     }
 
@@ -151,5 +154,54 @@ test("failed bind never advertises a relay and releases its reservation", async 
     assert.equal((await manager.allocateRoom("second", "token", "127.0.0.1"))?.port, port);
   } finally {
     manager.close();
+  }
+});
+
+test("isolated relay forwards UDP and releases its port on shutdown", { timeout: 10000 }, async () => {
+  const host = dgram.createSocket("udp4");
+  const client = dgram.createSocket("udp4");
+  const probe = dgram.createSocket("udp4");
+  await bindSocket(probe);
+  const port = probe.address().port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  const manager = new RelayProcess({
+    bindHost: "127.0.0.1", portStart: port, portEnd: port, hostIdleMs: 5000, clientIdleMs: 5000,
+  }, () => {});
+  try {
+    manager.start();
+    await bindSocket(host);
+    await bindSocket(client);
+    const endpoint = await manager.allocateRoom("room", "token", "127.0.0.1");
+    assert.equal(endpoint?.port, port);
+    await sendBuffer(host, buildHostRegister("token"), port, "127.0.0.1");
+    for (let i = 0; i < 100 && !manager.getRoomStatus("room").hasActiveHost; i++) await sleep(20);
+    assert.ok(manager.getRoomStatus("room").hasActiveHost);
+    const received = once(host, "message", { signal: AbortSignal.timeout(2000) });
+    const payload = Buffer.from("relay-check");
+    await sendBuffer(client, payload, port, "127.0.0.1");
+    const [packet] = await received;
+    assert.ok(packet.subarray(-payload.length).equals(payload));
+
+    const worker = manager["child"]!;
+    const stopped = once(worker, "close");
+    worker.kill();
+    await stopped;
+    assert.equal(manager.getRoomStatus("room").hasActiveHost, false);
+    for (let i = 0; i < 200 && !manager.getRoomStatus("room").hasSession; i++) await sleep(25);
+    assert.equal(manager.getRoomEndpoint("room", "127.0.0.1")?.port, port);
+    await sendBuffer(host, buildHostRegister("token"), port, "127.0.0.1");
+    for (let i = 0; i < 100 && !manager.getRoomStatus("room").hasActiveHost; i++) await sleep(20);
+    assert.ok(manager.getRoomStatus("room").hasActiveHost);
+  } finally {
+    host.close();
+    client.close();
+    await manager.close();
+  }
+  const check = dgram.createSocket("udp4");
+  try {
+    check.bind(port, "127.0.0.1");
+    await once(check, "listening");
+  } finally {
+    check.close();
   }
 });
