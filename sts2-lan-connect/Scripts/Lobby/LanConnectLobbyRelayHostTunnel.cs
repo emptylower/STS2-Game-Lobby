@@ -19,6 +19,8 @@ internal sealed class LanConnectLobbyRelayHostTunnel : IAsyncDisposable
     private static readonly TimeSpan RegisterInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ClientIdleTimeout = TimeSpan.FromSeconds(90);
 
+    private readonly RelayTrafficLog? _traffic =
+        System.Environment.GetEnvironmentVariable("STS2_LOBBY_TRAFFIC_LOG") == "1" ? new() : null;
     private readonly UdpClient _relaySocket;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<uint, RelayPeerProxy> _peers = new();
@@ -61,6 +63,7 @@ internal sealed class LanConnectLobbyRelayHostTunnel : IAsyncDisposable
         }
 
         _peers.Clear();
+        _traffic?.Report(final: true);
         _relaySocket.Dispose();
         _cts.Dispose();
         GD.Print($"sts2_lan_connect relay host tunnel: stopped roomId={_roomId}");
@@ -74,6 +77,8 @@ internal sealed class LanConnectLobbyRelayHostTunnel : IAsyncDisposable
             {
                 byte[] packet = BuildHostRegisterPacket(_hostToken);
                 await _relaySocket.SendAsync(packet, packet.Length);
+                _traffic?.Record(packet.Length, sent: true);
+                _traffic?.Report();
                 CleanupIdlePeers();
             }
             catch (OperationCanceledException)
@@ -107,6 +112,7 @@ internal sealed class LanConnectLobbyRelayHostTunnel : IAsyncDisposable
             try
             {
                 UdpReceiveResult result = await _relaySocket.ReceiveAsync(_cts.Token);
+                _traffic?.Record(result.Buffer.Length, sent: false);
                 if (!TryParseClientData(result.Buffer, out uint clientId, out byte[] payload))
                 {
                     continue;
@@ -134,6 +140,7 @@ internal sealed class LanConnectLobbyRelayHostTunnel : IAsyncDisposable
     {
         byte[] packet = BuildHostDataPacket(clientId, payload);
         await _relaySocket.SendAsync(packet, packet.Length);
+        _traffic?.Record(packet.Length, sent: true);
     }
 
     private void CleanupIdlePeers()
@@ -197,6 +204,46 @@ internal sealed class LanConnectLobbyRelayHostTunnel : IAsyncDisposable
         clientId = BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(Magic.Length + 1, 4));
         payload = buffer[(Magic.Length + 5)..];
         return true;
+    }
+
+    // Opt-in host diagnostics. Never log packet contents, remote endpoints or tokens.
+    private sealed class RelayTrafficLog
+    {
+        private readonly object _gate = new();
+        private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        private long _rx, _tx, _packets, _second, _bucketBytes, _peakBytes, _peakPackets, _bucketPackets, _lastReport;
+
+        public void Record(int bytes, bool sent)
+        {
+            lock (_gate)
+            {
+                long second = _clock.ElapsedMilliseconds / 1000;
+                if (_second != second)
+                {
+                    _second = second;
+                    _bucketBytes = _bucketPackets = 0;
+                }
+                if (sent) _tx += bytes;
+                else _rx += bytes;
+                _packets++;
+                _peakBytes = Math.Max(_peakBytes, _bucketBytes += bytes);
+                _peakPackets = Math.Max(_peakPackets, ++_bucketPackets);
+            }
+        }
+
+        public void Report(bool final = false)
+        {
+            string line;
+            lock (_gate)
+            {
+                long elapsed = _clock.ElapsedMilliseconds;
+                if (!final && elapsed - _lastReport < 30000) return;
+                _lastReport = elapsed;
+                double seconds = Math.Max(0.001, elapsed / 1000d);
+                line = FormattableString.Invariant($"sts2_lan_connect relay traffic: elapsedSec={seconds:F1} rxBytesPerSec={_rx/seconds:F1} txBytesPerSec={_tx/seconds:F1} combinedPps={_packets/seconds:F1} peakBytesPerSec={_peakBytes} peakPps={_peakPackets}");
+            }
+            GD.Print(line);
+        }
     }
 
     private sealed class RelayPeerProxy : IAsyncDisposable
