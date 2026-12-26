@@ -60,7 +60,7 @@ class RoomRelaySession {
     readonly roomId: string,
     readonly hostToken: string,
     readonly port: number,
-    bindHost: string,
+    private readonly bindHost: string,
     private readonly config: RelayManagerConfig,
     private readonly logEvent: (event: RelayLogEvent) => void,
     private readonly recordTraffic: (bytes: number) => void,
@@ -76,12 +76,20 @@ class RoomRelaySession {
         detail: `${error.name}: ${error.message}`,
       });
     });
-    this.socket.bind(this.port, bindHost, () => {
-      this.logEvent({
-        phase: "relay_listening",
-        roomId: this.roomId,
-        detail: `udp://${bindHost}:${this.port}`,
+  }
+
+  async bind() {
+    await new Promise<void>((resolve, reject) => {
+      this.socket.once("error", reject);
+      this.socket.bind(this.port, this.bindHost, () => {
+        this.socket.off("error", reject);
+        resolve();
       });
+    });
+    this.logEvent({
+      phase: "relay_listening",
+      roomId: this.roomId,
+      detail: `udp://${this.bindHost}:${this.port}`,
     });
   }
 
@@ -263,7 +271,10 @@ export class RoomRelayManager {
     this.cleanupTimer.unref();
   }
 
-  allocateRoom(roomId: string, hostToken: string, advertisedHost: string) {
+  private closed = false;
+
+  async allocateRoom(roomId: string, hostToken: string, advertisedHost: string) {
+    if (this.closed) return null;
     const existing = this.sessions.get(roomId);
     if (existing) {
       existing.setAdvertisedHost(advertisedHost);
@@ -291,6 +302,18 @@ export class RoomRelayManager {
         this.bandwidthMeter.recordBytes(bytes);
       },
     );
+    try {
+      await session.bind();
+    } catch {
+      this.portsInUse.delete(port);
+      session.close();
+      return null;
+    }
+    if (this.closed || this.sessions.has(roomId)) {
+      session.close();
+      this.portsInUse.delete(port);
+      return this.sessions.get(roomId)?.getEndpoint() ?? null;
+    }
     session.setAdvertisedHost(advertisedHost);
     this.sessions.set(roomId, session);
     this.logEvent({
@@ -347,6 +370,7 @@ export class RoomRelayManager {
   }
 
   close() {
+    this.closed = true;
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;

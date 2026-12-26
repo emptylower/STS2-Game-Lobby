@@ -55,7 +55,7 @@ test("relay traffic snapshot reports active sessions and bytes in window", async
   );
   manager.start();
 
-  const endpoint = manager.allocateRoom("room-test", "token-test", "127.0.0.1");
+  const endpoint = await manager.allocateRoom("room-test", "token-test", "127.0.0.1");
   assert.ok(endpoint);
 
   const hostSocket = dgram.createSocket("udp4");
@@ -131,3 +131,25 @@ function sendBuffer(socket: dgram.Socket, payload: Buffer, port: number, host: s
     });
   });
 }
+
+test("failed bind never advertises a relay and releases its reservation", async () => {
+  const blocker = dgram.createSocket("udp4");
+  await bindSocket(blocker);
+  const port = blocker.address().port;
+  const manager = new RoomRelayManager({
+    bindHost: "127.0.0.1", portStart: port, portEnd: port, hostIdleMs: 5000, clientIdleMs: 5000,
+  }, () => {});
+  try {
+    const failed = await manager.allocateRoom("first", "token", "127.0.0.1");
+    assert.equal(failed, null);
+    assert.equal(manager.getRoomStatus("first").hasSession, false);
+  } finally {
+    await new Promise<void>(resolve => blocker.close(() => resolve()));
+    manager.removeRoom("first");
+  }
+  try {
+    assert.equal((await manager.allocateRoom("second", "token", "127.0.0.1"))?.port, port);
+  } finally {
+    manager.close();
+  }
+});

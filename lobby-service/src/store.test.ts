@@ -2001,3 +2001,27 @@ test("modPreflight rejects missing full and closed rooms without exposing invent
     (error: unknown) => error instanceof LobbyStoreError && error.code === "room_closed",
   );
 });
+
+test("cleanupExpired respects fresh host control traffic until both signals expire", () => {
+  const store = new LobbyStore(baseConfig);
+  const now = new Date("2026-03-10T00:00:00.000Z");
+  const created = store.createRoom(
+    {
+      roomName: "会过期房间",
+      hostPlayerName: "Host",
+      gameMode: "standard",
+      version: "1.2.3",
+      modVersion: "0.5.0",
+      maxPlayers: 4,
+      hostConnectionInfo: {
+        enetPort: 33771,
+      },
+    },
+    "203.0.113.10",
+    now,
+  );
+
+  store.touchHostSession(created.roomId, new Date(now.getTime() + 39_000));
+  assert.deepEqual(store.cleanupExpired(new Date(now.getTime() + 40_000)), []);
+  assert.deepEqual(store.cleanupExpired(new Date(now.getTime() + 75_000)), [created.roomId]);
+});

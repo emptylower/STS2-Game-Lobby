@@ -856,7 +856,7 @@ export class LobbyStore {
       const hostExpired = hostSession
         ? now.getTime() - hostSession.lastSeenAt.getTime() > this.config.heartbeatTimeoutMs
         : true;
-      if ((roomExpired || hostExpired) && !shouldRetainRoom(room.roomId)) {
+      if ((!hostSession || (roomExpired && hostExpired)) && !shouldRetainRoom(room.roomId)) {
         this.removeRoom(room.roomId);
         deletedRoomIds.push(room.roomId);
       }

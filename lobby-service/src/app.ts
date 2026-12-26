@@ -720,7 +720,7 @@ export async function createLobbyService(
         roomId: room.roomId,
         hostToken: room.hostToken,
       };
-      const relayEndpoint = relayManager.allocateRoom(room.roomId, room.hostToken, resolveAdvertisedRelayHost(req));
+      const relayEndpoint = await relayManager.allocateRoom(room.roomId, room.hostToken, resolveAdvertisedRelayHost(req));
       assertRelayCreateReady(env.connectionStrategy, relayEndpoint != null);
       if (relayEndpoint) {
         room.relayEndpoint = relayEndpoint;
