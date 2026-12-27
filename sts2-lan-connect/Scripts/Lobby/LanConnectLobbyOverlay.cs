@@ -234,6 +234,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
     private bool _refreshInFlight;
     private bool _actionInFlight;
     private double _timeUntilAutoRefresh;
+    private LobbyApiClient? _pollClient;
+    private long _nextAnnouncementPoll;
     private double _progressDialogTick;
     private double _progressDialogVisibleDuration;
     private int _progressDialogDotCount;
@@ -461,6 +463,8 @@ internal sealed partial class LanConnectLobbyOverlay : Control
 
     public override void _ExitTree()
     {
+        _pollClient?.Dispose();
+        _pollClient = null;
         if (ReferenceEquals(Instance, this))
         {
             Instance = null;
@@ -3403,9 +3407,20 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         {
             List<LobbyRoomSummary> previousRooms = new(_rooms);
             string? selectedRoomId = GetSelectedRoom()?.RoomId ?? _selectedRoomId;
-            using LobbyApiClient apiClient = LobbyApiClient.CreateConfigured();
+            if (_pollClient == null || !_pollClient.MatchesCurrentServer())
+            {
+                var replacement = LobbyApiClient.CreateConfigured();
+                _pollClient?.Dispose();
+                _pollClient = replacement;
+                _nextAnnouncementPoll = 0;
+                _announcements.Clear();
+            }
+            LobbyApiClient apiClient = _pollClient;
+            bool pollAnnouncements = userInitiated || System.Environment.TickCount64 >= _nextAnnouncementPoll;
             Task<double?> probeTask = MeasureLobbyProbeRttSafeAsync(apiClient, cancellationToken);
-            Task<(bool Success, IReadOnlyList<LobbyAnnouncementItem> Items)> announcementTask = FetchAnnouncementsSafeAsync(apiClient, cancellationToken);
+            Task<(bool Success, IReadOnlyList<LobbyAnnouncementItem> Items)> announcementTask = pollAnnouncements
+                ? FetchAnnouncementsSafeAsync(apiClient, cancellationToken)
+                : Task.FromResult((false, (IReadOnlyList<LobbyAnnouncementItem>)Array.Empty<LobbyAnnouncementItem>()));
             Task<IReadOnlyList<LobbyRoomSummary>> roomsTask = apiClient.GetRoomsAsync(cancellationToken);
             await Task.WhenAll(probeTask, announcementTask, roomsTask);
             IReadOnlyList<LobbyRoomSummary> rooms = await roomsTask;
@@ -3415,13 +3430,18 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             _consecutiveRefreshFailures = 0;
             _rooms.Clear();
             _rooms.AddRange(rooms);
-            if (announcementSuccess)
+            _timeUntilAutoRefresh = PollIntervalSeconds(rooms.Count, measuredProbeRtt);
+            if (pollAnnouncements)
             {
-                ApplyAnnouncements(announcementItems);
-            }
-            else
-            {
-                EnsureAnnouncementFallback();
+                if (announcementSuccess)
+                {
+                    _nextAnnouncementPoll = System.Environment.TickCount64 + 60_000;
+                    ApplyAnnouncements(announcementItems);
+                }
+                else
+                {
+                    EnsureAnnouncementFallback();
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(selectedRoomId) && _rooms.Exists(room => room.RoomId == selectedRoomId))
@@ -3452,13 +3472,13 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             SetStatus(string.Empty);
             return true;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
         catch (LobbyServiceException ex)
         {
-            _consecutiveRefreshFailures++;
+            ScheduleRefreshRetry();
             _lastLobbyRttMs = -1d;
             GD.Print($"sts2_lan_connect overlay: refresh failed with lobby error {ex.Code} - {ex.Message}");
             EnsureAnnouncementFallback();
@@ -3475,7 +3495,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
         catch (Exception ex)
         {
-            _consecutiveRefreshFailures++;
+            ScheduleRefreshRetry();
             _lastLobbyRttMs = -1d;
             GD.Print($"sts2_lan_connect overlay: refresh failed with exception {ex.Message}");
             EnsureAnnouncementFallback();
@@ -3498,6 +3518,29 @@ internal sealed partial class LanConnectLobbyOverlay : Control
         }
     }
 
+    internal static double PollIntervalSeconds(int rooms, double? probeMs)
+    {
+        if (probeMs >= 1000 || rooms >= 300) return 20d;
+        if (probeMs >= 500 || rooms >= 150) return 16d;
+        if (rooms >= 80) return 12d;
+        return LanConnectConstants.LobbyRefreshIntervalSeconds;
+    }
+
+    private void ScheduleRefreshRetry()
+    {
+        _consecutiveRefreshFailures++;
+        double delay = _consecutiveRefreshFailures switch
+        {
+            1 => 10d,
+            2 => 15d,
+            3 => 25d,
+            _ => 30d
+        };
+        // Only automatic refresh observes this delay. Manual refresh stays available.
+        _timeUntilAutoRefresh = Math.Max(PollIntervalSeconds(_rooms.Count, _lastLobbyRttMs),
+            delay * (0.9d + System.Random.Shared.NextDouble() * 0.2d));
+    }
+
     private async Task<(bool Success, IReadOnlyList<LobbyAnnouncementItem> Items)> FetchAnnouncementsSafeAsync(
         LobbyApiClient apiClient,
         CancellationToken cancellationToken = default)
@@ -3507,7 +3550,7 @@ internal sealed partial class LanConnectLobbyOverlay : Control
             IReadOnlyList<LobbyAnnouncementItem> items = await apiClient.GetAnnouncementsAsync(cancellationToken);
             return (true, items);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }

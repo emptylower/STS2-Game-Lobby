@@ -1,7 +1,9 @@
 using System;
 using System.Diagnostics;
 using System.Collections.Generic;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -13,6 +15,12 @@ namespace Sts2LanConnect.Scripts;
 internal sealed class LobbyApiClient : IDisposable
 {
     private readonly HttpClient _httpClient;
+    private (EntityTagHeaderValue Tag, string Json)? _roomCache;
+
+    internal bool MatchesCurrentServer() =>
+        _baseUri.AbsoluteUri == new Uri(NormalizeBaseUrl(LanConnectConfig.LobbyServerBaseUrl)).AbsoluteUri &&
+        (_readAccessToken ?? "") == (LanConnectConfig.LobbyReadAccessToken ?? "").Trim() &&
+        (_createRoomToken ?? "") == (LanConnectConfig.LobbyCreateRoomToken ?? "").Trim();
     private readonly Uri _baseUri;
     private readonly Uri _controlUri;
     private readonly string? _readAccessToken;
@@ -39,7 +47,12 @@ internal sealed class LobbyApiClient : IDisposable
             ? DescribeResolvedConfiguration()
             : DescribeInjectedConfiguration();
         _httpClient = new HttpClient(
-            httpMessageHandler ?? new HttpClientHandler(),
+            httpMessageHandler ?? new SocketsHttpHandler
+            {
+                AutomaticDecompression = DecompressionMethods.GZip,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+                UseCookies = false
+            },
             disposeHttpMessageHandler)
         {
             BaseAddress = _baseUri,
@@ -209,6 +222,12 @@ internal sealed class LobbyApiClient : IDisposable
         _diagnosticSink($"sts2_lan_connect lobby api: {method.Method} {requestUri} ({DescribePayload(payload)}) config={_diagnosticConfiguration}");
         using HttpRequestMessage request = new(method, path);
         ApplyAuthorizationHeaders(request, includeCreateRoomToken);
+        bool rooms = method == HttpMethod.Get && path == "rooms";
+        var cached = rooms ? _roomCache : null;
+        if (cached.HasValue)
+        {
+            request.Headers.IfNoneMatch.Add(cached.Value.Tag);
+        }
         if (payload != null)
         {
             string json = JsonSerializer.Serialize(payload, LanConnectJson.Options);
@@ -218,7 +237,11 @@ internal sealed class LobbyApiClient : IDisposable
         using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken);
         string text = await response.Content.ReadAsStringAsync(cancellationToken);
         _diagnosticSink($"sts2_lan_connect lobby api: {method.Method} {requestUri} -> {(int)response.StatusCode}");
-        if (!response.IsSuccessStatusCode)
+        if (response.StatusCode == HttpStatusCode.NotModified && cached.HasValue)
+        {
+            text = cached.Value.Json;
+        }
+        else if (!response.IsSuccessStatusCode)
         {
             throw BuildException(text, (int)response.StatusCode);
         }
@@ -234,6 +257,13 @@ internal sealed class LobbyApiClient : IDisposable
             throw new LobbyServiceException("大厅服务返回了空响应。", "empty_response", (int)response.StatusCode);
         }
 
+        // Cache only successful, parsed responses. Re-parse 304s so UI mutations
+        // cannot affect the server snapshot or another lobby instance.
+        if (rooms && response.StatusCode == HttpStatusCode.OK)
+        {
+            _roomCache = response.Headers.ETag is { } tag && response.Headers.CacheControl?.NoStore != true
+                ? (tag, text) : null;
+        }
         return parsed;
     }
 

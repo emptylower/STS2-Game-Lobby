@@ -1,3 +1,7 @@
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
+import { RollingBandwidthMeter } from "./rolling-bandwidth.js";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { readFileSync } from "node:fs";
@@ -33,6 +37,7 @@ import type {
   AiModerationProtocol,
   ModerationSurface,
 } from "./moderation/ai-types.js";
+import { RelayProcess } from "./relay-process.js";
 import { RoomRelayManager } from "./relay.js";
 import { cleanupExpiredRooms } from "./room-cleanup.js";
 import {
@@ -261,6 +266,9 @@ export async function createLobbyService(
   dependencies: LobbyServiceDependencies = createProductionDependencies(),
 ): Promise<LobbyService> {
   const env = config;
+  const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  let lastReport = 0;
+  let expiredRooms = 0;
   const peerEnv = env.peer;
   const roomPeers = new Map<string, Set<ControlPeer>>();
 
@@ -283,7 +291,8 @@ export async function createLobbyService(
       roomSessionId,
     ),
   });
-  const relayManager = new RoomRelayManager(
+  const Relay = env.relayProcessEnabled ? RelayProcess : RoomRelayManager;
+  const relayManager = new Relay(
     {
       bindHost: env.relayBindHost,
       portStart: env.relayPortStart,
@@ -435,6 +444,16 @@ export async function createLobbyService(
     next();
   });
   const jsonEnvelopeLimitBytes = Math.max(32 * 1024, env.modSyncMaxPayloadBytes + 16 * 1024);
+  const httpEgress = new RollingBandwidthMeter();
+  app.use((req, res, next) => {
+    res.once("finish", () => {
+      // Count encoded response bodies, not advertised lengths on bodyless responses.
+      if (req.method !== "HEAD" && res.statusCode !== 304 && res.statusCode !== 204) {
+        httpEgress.recordBytes(Number(res.getHeader("content-length")));
+      }
+    });
+    next();
+  });
   app.use(express.json({ limit: jsonEnvelopeLimitBytes }));
   app.use((req, res, next) => {
     const startedAt = Date.now();
@@ -461,7 +480,7 @@ export async function createLobbyService(
     const relayTrafficSnapshot = relayManager.getTrafficSnapshot();
     res.json({
       ok: true,
-      rooms: store.listRooms().length,
+      rooms: store.countVisibleRooms(),
       strictGameVersionCheck: env.strictGameVersionCheck,
       strictModVersionCheck: env.strictModVersionCheck,
       connectionStrategy: env.connectionStrategy,
@@ -593,14 +612,40 @@ export async function createLobbyService(
     console.log(`[chat] ticket issued expiresAt=${issued.expiresAt}`);
   });
 
-  app.get("/rooms", (req, res) => {
+  const pendingRelays = new Set<string>();
+  const compress = promisify(gzip);
+  const roomViews = new Map<boolean, {
+    revision: number; expires: number; json: Buffer; compressed?: Promise<Buffer>;
+  }>();
+  app.get("/rooms", async (req, res) => {
     cleanupExpiredRoomsNow();
     if (!env.publicRoomListEnabled && !isTrustedOperationsRequest(req) && !hasLobbyReadAccessToken(req)) {
       throw new HttpError(403, "room_list_disabled", "房间列表未公开。请通过游戏客户端查询或使用受信请求。");
     }
 
     const trustedView = isTrustedOperationsRequest(req) || hasLobbyReadAccessToken(req);
-    res.json(store.listRooms().map((room) => toRoomListView(room, trustedView)));
+    const now = performance.now();
+    let view = roomViews.get(trustedView);
+    if (!view || view.revision !== store.listRevision || view.expires <= now) {
+      const json = JSON.stringify(store.listRooms()
+        .filter(room => !pendingRelays.has(room.roomId))
+        .map(room => toRoomListView(room, trustedView)));
+      view = { revision: store.listRevision, expires: now + 500, json: Buffer.from(json) };
+      roomViews.set(trustedView, view);
+    }
+    res.set("Cache-Control", "private, no-cache");
+    res.vary("Accept-Encoding");
+    res.vary("Authorization");
+    res.vary("X-Lobby-Access-Token");
+    res.set("Content-Type", "application/json; charset=utf-8");
+    if (req.get("Accept-Encoding") && req.acceptsEncodings("gzip", "identity") === "gzip") {
+      // Coalesce concurrent requests for the same exact access-scoped snapshot.
+      view.compressed ??= compress(view.json, { level: 4 });
+      const body = await view.compressed;
+      res.set("Content-Encoding", "gzip").send(body);
+    } else {
+      res.send(view.json);
+    }
   });
 
   app.get("/announcements", (_req, res) => {
@@ -715,12 +760,17 @@ export async function createLobbyService(
         }
       }
 
-      const room = store.createRoom(roomInput, requestIp(req));
+      const room = await store.createRoomAsync(roomInput, requestIp(req));
       createdRoom = {
         roomId: room.roomId,
         hostToken: room.hostToken,
       };
-      const relayEndpoint = relayManager.allocateRoom(room.roomId, room.hostToken, resolveAdvertisedRelayHost(req));
+      pendingRelays.add(room.roomId);
+      const relayEndpoint = await relayManager.allocateRoom(room.roomId, room.hostToken, resolveAdvertisedRelayHost(req))
+        .finally(() => {
+          pendingRelays.delete(room.roomId);
+          roomViews.clear();
+        });
       assertRelayCreateReady(env.connectionStrategy, relayEndpoint != null);
       if (relayEndpoint) {
         room.relayEndpoint = relayEndpoint;
@@ -786,7 +836,7 @@ export async function createLobbyService(
 
       assertCreateJoinRateLimit(req, "join_room");
       await assertNameAllowedByModeration(joinInput.playerName, "player_name", requestIp(req));
-      const response = store.joinRoom(req.params.id, joinInput);
+      const response = await store.joinRoomAsync(req.params.id, joinInput);
       const relayEndpoint = relayManager.getRoomEndpoint(req.params.id, resolveAdvertisedRelayHost(req));
       if (relayEndpoint) {
         response.connectionPlan.relayAllowed = true;
@@ -856,7 +906,7 @@ export async function createLobbyService(
       }
 
       cleanupExpiredRoomsNow();
-      const result = store.modPreflight(req.params.id, {
+      const result = await store.modPreflightAsync(req.params.id, {
         playerName,
         password,
         gameVersion,
@@ -1314,6 +1364,8 @@ export async function createLobbyService(
   });
 
   const server = createServer(app);
+  // Keep the connections alive across normal and slowed lobby polls.
+  server.keepAliveTimeout = 25_000;
   // Both WebSocket servers are noServer; the single upgrade router owns path dispatch.
   const wss = new WebSocketServer({ noServer: true, maxPayload: env.chat.maxPayloadBytes });
   const chatWss = new WebSocketServer({ noServer: true, maxPayload: env.chat.maxPayloadBytes });
@@ -1740,7 +1792,7 @@ export async function createLobbyService(
       getSnapshot: () => {
         const guard = getCreateRoomGuardSnapshot();
         return {
-          rooms: store.listRooms().length,
+          rooms: store.countVisibleRooms(),
           currentBandwidthMbps: guard.currentBandwidthMbps,
           bandwidthCapacityMbps: guard.bandwidthCapacityMbps,
           resolvedCapacityMbps: guard.resolvedCapacityMbps,
@@ -1855,7 +1907,24 @@ export async function createLobbyService(
         port: addressInfo.port,
       };
 
+      loopDelay.enable();
+      lastReport = performance.now();
       cleanupInterval = setInterval(() => {
+        if (performance.now() - lastReport >= 30_000) {
+          const traffic = relayManager.getTrafficSnapshot();
+          console.log("[lobby] performance", JSON.stringify({
+            loopP99Ms: Math.round(loopDelay.percentile(99) / 1e6),
+            loopMaxMs: Math.round(loopDelay.max / 1e6),
+            rssMiB: Math.round(process.memoryUsage().rss / 1048576),
+            rooms: store.countVisibleRooms(), expiredRooms, relayHosts: traffic.activeHosts,
+            relayClients: traffic.activeClients, relayCombinedMbps: traffic.currentBandwidthMbps,
+            relayInMbps: traffic.inboundMbps, relayOutMbps: traffic.outboundMbps,
+            httpBodyOutMbps: httpEgress.getSnapshot().currentBandwidthMbps,
+          }));
+          lastReport = performance.now();
+          expiredRooms = 0;
+          loopDelay.reset();
+        }
         cleanupExpiredRoomsNow();
         cleanupExpiredServerAdminSessions();
 
@@ -1915,7 +1984,8 @@ export async function createLobbyService(
     await aiModeration.close();
 
     try {
-      relayManager.close();
+      loopDelay.disable();
+      await relayManager.close();
     } catch {
       // best-effort cleanup after partial start
     }
@@ -1961,6 +2031,7 @@ export async function createLobbyService(
       return;
     }
     closed = true;
+    loopDelay.disable();
     started = false;
     boundAddress = null;
     serviceUpdateManager.stop();
@@ -2018,7 +2089,7 @@ export async function createLobbyService(
       chatWss.close(() => resolve());
     });
 
-    relayManager.close();
+    await relayManager.close();
 
     await closeHttpServerAndConnections();
   }
@@ -2140,6 +2211,7 @@ export async function createLobbyService(
       closeRoomSockets,
       log: (message) => console.log(message),
     }, now);
+    expiredRooms += deletedRoomIds.length;
     return deletedRoomIds;
   }
 
@@ -2734,7 +2806,7 @@ export async function createLobbyService(
     const state = serverAdminStateStore.getState();
     const relayTrafficSnapshot = relayManager.getTrafficSnapshot();
     return createRoomBandwidthGuard.getSnapshot({
-      currentBandwidthMbps: relayTrafficSnapshot.currentBandwidthMbps,
+      currentBandwidthMbps: relayTrafficSnapshot.outboundMbps + httpEgress.getSnapshot().currentBandwidthMbps,
       bandwidthCapacityMbps: state.bandwidthCapacityMbps,
       probePeak7dCapacityMbps: state.probePeak7dCapacityMbps,
       // The bandwidth-saturation guard is a courtesy for operators who opted

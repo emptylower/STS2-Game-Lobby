@@ -113,6 +113,8 @@ lobby-service/src/moderation/moderation-service.ts
 lobby-service/src/moderation/normalize.ts
 lobby-service/src/moderation/provider.ts
 lobby-service/src/moderation/state-store.ts
+lobby-service/src/relay-child.ts
+lobby-service/src/relay-process.ts
 lobby-service/src/relay.ts
 lobby-service/src/rolling-bandwidth.ts
 lobby-service/src/room-cleanup.ts

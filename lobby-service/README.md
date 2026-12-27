@@ -665,3 +665,19 @@ When `LOBBY_ACCESS_TOKEN` is unset, `CREATE_ROOM_TOKEN` also authorizes protecte
 - Environment variables: see [`../deploy/lobby-service.env.example`](../deploy/lobby-service.env.example)
 - Current deployment guide (Chinese): [`../docs/STS2_LOBBY_DEPLOYMENT_GUIDE_ZH.md`](../docs/STS2_LOBBY_DEPLOYMENT_GUIDE_ZH.md)
 - Historical compatibility notes are intentionally demoted and not part of the v0.5.4 path
+
+## 大厅稳定性与兼容性
+
+- 默认保持进程内中继。设置 `RELAY_PROCESS_ENABLED=true` 并重启后，服务会派生一个 Node.js 子进程处理 UDP。部署时需允许派生子进程并包含编译生成的 `dist/relay-child.js`。恢复默认值再重启即可回退。切换前应等待在玩房间结束。
+- 子进程退出后，大厅保留房间记录，约 2 秒后尝试重启并绑定原端口。房主仍需重新注册，已有 UDP 客户端映射无法恢复。请勿将此机制视为对局无损切换。隔离模式流量统计约每秒更新，进程退出会重置流量窗口。
+- 房间 HTTP 心跳与已认证房主控制消息共同判断房主活跃状态，活跃中继仍可保护房间。控制连接持续在线而 HTTP 心跳中断时，房间人数等信息可能暂时滞后。实际超时以部署环境变量为准。
+- HTTP、WebSocket 与 UDP 消息格式不变。涉及密码的建房、加入和 Mod 预检查最多同时运行 2 个密码计算，另可排队 32 个，超限返回 HTTP 503 和 `server_busy`，客户端宜稍后重试。强制中继建房没有可用端口时返回原有的 `503 relay_unavailable`。服务端内部调用 `allocateRoom` 需要 await。
+- 房间列表按访问权限分别缓存最多 500 毫秒，人数、状态、中继或续局槽位变动使缓存立即失效。仅更新时间戳的心跳不会清空列表缓存，列表里的 lastHeartbeatAt 最多滞后 500 毫秒。服务端过期判断始终使用实时心跳时间。每 30 秒输出一次 `[lobby] performance` 日志，含事件循环 P99、峰值、进程常驻内存、过期房间数和中继收发合计带宽。隔离时内存与事件循环指标只代表大厅主进程。带宽按 100 毫秒时间桶近似计算，不能用作公网出口带宽。
+
+## 小带宽部署
+
+- 新旧客户端可混用。服务端根据 `Accept-Encoding` 为 `GET /rooms` 选择 gzip 或原始 JSON。同一权限视图的并发请求共享一个压缩任务。客户端按服务器地址与访问凭据隔离列表缓存，使用 `If-None-Match` 重新验证。服务端判断内容一致可返回 304。代理应保留协商、校验和 Vary 头，避免共享缓存私人响应。
+- 旧客户端若未声明 gzip，仍会下载原始列表。更新客户端后，大厅会复用 HTTP 连接。服务端默认保持空闲连接 25 秒。自动轮询在少于 80 间时为 8 秒，80～149 间为 12 秒，150～299 间为 16 秒，300 间起为 20 秒。探测耗时达到 500 或 1000 毫秒时分别至少等 16 或 20 秒。成功获取的公告约每分钟重新拉取一次。手动刷新不受自动轮询间隔约束。
+- **指标语义变化**。`currentBandwidthMbps` 与建房保护使用最近 30 秒的估算出口速率，计入中继 UDP 发送载荷以及带 Content-Length 的已完成 HTTP 响应正文（按编码后大小）。`relayTrafficBytesInWindow` 保持为 UDP 双向合计。日志中的 relayInMbps、relayOutMbps、httpBodyOutMbps 分别为中继入站、出站和 HTTP 正文出站。没有计入 WebSocket、分块传输、协议头和重传，代理再压缩以及内网请求也会造成差异，不能替代云厂商出口监控。
+- 公共节点可在管理面板按实际出口上限配置 bandwidthCapacityMbps。现有建房保护仍按 90% 阻止、低于 85% 恢复。容量未知时不强制阻止。不会自动切换直连。
+- 可选实测：在启动游戏前给房主进程设置 `STS2_LOBBY_TRAFFIC_LOG=1`。使用中继时约每 30 秒及隧道关闭时在本机输出 `relay traffic`，含房主隧道累计平均收发字节/秒、双向合计 PPS、按秒分桶的峰值。包含注册包，无包内容或令牌，未测量其他玩家到服务器的链路。取消变量并重启即可关闭。

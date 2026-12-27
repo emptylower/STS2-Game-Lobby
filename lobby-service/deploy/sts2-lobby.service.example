@@ -9,6 +9,7 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
+Environment=RELAY_PROCESS_ENABLED=false
 Type=simple
 WorkingDirectory=/opt/sts2-lobby/lobby-service
 # Parser defaults are explicit here; the later EnvironmentFile remains the
